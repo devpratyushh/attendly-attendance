@@ -1,0 +1,33 @@
+name: Promote deployed Attendly images
+
+on:
+  push:
+    branches:
+      - attendly-production-publish-20261201
+    paths:
+      - .github/workflows/publish-attendly-production.yml
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  promote:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Tag the exact deployed Linux x64 images
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          registry="ghcr.io/${GITHUB_REPOSITORY,,}"
+          while read -r service digest; do
+            repo="$registry/$service"
+            docker buildx imagetools create --prefer-index=false \
+              --tag "$repo:production" --tag "$repo:production-20261201" "$repo@$digest"
+            docker buildx imagetools inspect "$repo:production" --format '{{json .Manifest}}'
+          done <<'IMAGES'
+          api sha256:bb01ddf844b25667d34fad72ca6eb8f2fd008c1cf98cca090ae2c1b17918f8d7
+          web sha256:44c6525d68bc12faaa4abb97d72ca8c3977b5c9c34618c8fa30bb69ebda4dbb3
+          cloudflared sha256:a402a90577df31aa392dbce73d056ece0fe9083642eeefff28a5a94656e9e4a2
+          IMAGES
