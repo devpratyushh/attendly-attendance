@@ -101,30 +101,25 @@ On the server, the default classroom-image retention is **24 hours after success
 
 Unfinalized server sessions are not automatically deleted, because the server cannot know whether they contain the only recoverable copy. Staff should review abandoned sessions rather than applying a destructive timer. Enrollment photos/embeddings are a separate consent-governed lifecycle: retain while enrollment is active and needed, remove through authorized student/biometric management. Approved/rejected pending biometric retention should be configured with the college's privacy/appeal process before deployment. Backups and object-storage versions also need explicit expiry; deleting the live object alone is insufficient.
 
-## Practical online architecture
+## Online deployment
 
-Start with one maintainable application, not a microservice fleet:
+The live deployment uses three Compose services on one host. Cloudflare serves `attendly.devpratyush.cv` over HTTPS and connects through the named tunnel started by `cloudflared`. Caddy serves the React build and sends API and private media requests to FastAPI over a private Docker network. The deployment requires no inbound ports on the Docker host.
 
-```
-Installed PWA / browser
-    | HTTPS, same-origin cookie authentication
-FastAPI web/API service
-    |-- Managed PostgreSQL: users, memberships, timetable, sessions, attendance, jobs, audits
-    |-- Private S3-compatible object bucket: temporary images and enrollment media
-    `-- Bounded recognition worker: persistent jobs, InsightFace/ONNX, CPU or GPU
-```
+FastAPI runs one bounded background recognition worker. SQLite holds accepted photos and job state until the worker commits their results. Pending work can resume after a restart. The persistent `attendly_data` volume holds the database and private media, while a read-only model directory supplies the InsightFace weights. A host migration restores this volume before starting the connector on the destination. See the [installation and migration steps](../README.md#production-installation).
 
-Use PostgreSQL for relational constraints, transactional commits, concurrent faculty use, backups, and row locking. Keep the current SQLAlchemy data layer, replace ad-hoc SQLite additions with versioned migrations, and add a persistent processing-jobs table. An initial worker can claim jobs transactionally from PostgreSQL; Redis is unnecessary until throughput justifies it. Return `202` and a job ID for asynchronous recognition, persist status/results, and limit worker concurrency so a large class does not block login or student reads. Recognition is currently synchronous in the local FastAPI request; that worker integration is future deployment work.
+### Scale-out plan
 
-Use a private S3-compatible bucket because application disks are not reliable shared storage across replicas. Permit uploads only after the API authorizes the teacher, class, occurrence, content type, size, and request ID. Short-lived signed URLs or authorized API streaming should control reads. Store object keys in PostgreSQL and apply lifecycle deletion only after the session is committed. No public bucket or permanent public facial-image URLs. A storage abstraction and provider configuration are needed; no cloud provider has been connected by this change.
+A multi-host deployment would use versioned database migrations, PostgreSQL for shared records and job claims, private object storage for images, and separate workers for recognition. Let workers claim jobs transactionally and bound their concurrency so recognition load leaves capacity for login and student reads. Keep the public HTTPS origin so existing browser queues can continue to sync.
+
+Authorize uploads by teacher, class, occurrence, content type, size, and request ID. Store object keys in PostgreSQL and authorize reads through the API or short-lived signed URLs. Apply media lifecycle deletion after session commit. Shared storage and worker coordination are prerequisites for multiple API replicas.
 
 For a college, model academic terms, courses/subjects, sections, effective-dated enrollments, faculty teaching assignments, and actual scheduled lecture occurrences. Reference the canonical occurrence in attendance, and enforce one record per student/occurrence. Snapshot the relevant roster at the lecture's capture time so later enrollments do not rewrite history. Use soft-deleted identities and effective-dated memberships instead of deleting academic history when someone leaves. The current local account-removal workflow is not yet a college records-retention system. Define a controlled correction process with version checks and append-only audit entries for finalized attendance.
 
 Keep same-origin secure HttpOnly/SameSite session cookies, add login throttling and staff MFA, and integrate the institution's OIDC/SAML identity provider if available. Admin/class-teacher/teacher/student privileges stay enforced on the API and private media endpoints. Do not put administrator powers or bearer tokens into offline browser metadata. Add tenant/college scope before serving multiple institutions.
 
-Student and teacher portals must read the same committed database rows. The current student portal refreshes every 30 seconds while visible and on focus, plus manual refresh. A future asynchronous worker should publish a committed version/event; polling remains adequate initially, with SSE as an optional later improvement. Never publish a "final" event before the database transaction succeeds.
+Student and teacher portals must read the same committed database rows. The current student portal refreshes every 30 seconds while visible and on focus, plus manual refresh. Polling remains adequate for the current worker. SSE can be added later for committed updates. Never publish a "final" event before the database transaction succeeds.
 
-Before public deployment: HTTPS, managed secrets, secure cookies, trusted-origin configuration, CSP/security headers, migrations, transaction locking for multiple API workers, upload malware/type/size controls, backups with restore tests, metrics/job alerts, retention enforcement, and institutional privacy/consent review. This is a deployment checklist, not a claim that these services already exist.
+Before expanding to a wider rollout, validate backup restores, monitor resource and job failures, and review consent and retention with the institution. A multi-worker deployment also needs coordinated migrations and transaction locking.
 
 ## Validation and honest limits
 

@@ -2,11 +2,11 @@
 
 College attendance management with role-based portals, face recognition, and persistent offline capture.
 
-[User walkthrough](#user-walkthrough) · [Local setup](#run-locally) · [Architecture](docs/architecture-and-offline.md)
+[Production installation](#production-installation) · [User walkthrough](#user-walkthrough) · [Local setup](#run-locally) · [Architecture](docs/architecture-and-offline.md)
 
 Attendly helps teachers capture a classroom, review uncertain matches, and finalize attendance. Students can see their own confirmed records and submit enrollment photos; administrators and class teachers manage the school community.
 
-> **Project status:** working local application with a real FastAPI/SQLite backend. Cloud hosting, managed databases, object storage, campus SSO, and timetable integration are not configured. Recognition accuracy must be evaluated on representative classroom data before operational use.
+> **Production address:** [attendly.devpratyush.cv](https://attendly.devpratyush.cv). Attendly runs on one Docker host behind a named Cloudflare Tunnel. Evaluate recognition on representative classroom data before operational use.
 
 ## Features
 
@@ -67,29 +67,30 @@ flowchart TB
 
 The service worker caches the application shell, not private API responses or biometric images. Background Sync is browser-dependent, so reopening the app and foreground retries are important. **Recognition and finalization still require the server.**
 
-### Proposed production deployment (not currently implemented)
+### Production deployment
 
-For a college pilot, start with one maintainable application and a bounded CPU inference worker; introduce managed services as load grows. The diagram below is a target design, **not** a claim that these services are already deployed.
+Attendly runs at [attendly.devpratyush.cv](https://attendly.devpratyush.cv). Cloudflare terminates public HTTPS and the named tunnel reaches Caddy over the Docker network. Caddy serves the React app and proxies the API and private media to one FastAPI process. That process runs the background recognition worker and stores SQLite and media in a persistent Docker volume.
 
 ```mermaid
 flowchart TB
-    Clients["Faculty and student browsers / installed PWA"]
-    Proxy["HTTPS reverse proxy: TLS, React build and /api routing"]
-    API["FastAPI: authentication and attendance"]
-    PG[("PostgreSQL: accounts, attendance and jobs")]
-    Storage[("Private object storage: temporary photos")]
-    Worker["Recognition worker: InsightFace / ONNX CPU"]
-    Clients <--> Proxy
-    Proxy <--> API
-    API <--> PG
-    API <--> Storage
-    Worker <-->|"Claim jobs and save results"| PG
-    Worker <--> Storage
+    Clients["Browsers, installed PWA, and Android teacher app"]
+    Edge["Cloudflare HTTPS · attendly.devpratyush.cv"]
+    subgraph Host["Single Docker host"]
+        Tunnel["cloudflared · named tunnel"]
+        Web["Caddy · React app and reverse proxy"]
+        API["FastAPI · authentication, attendance, and recognition worker"]
+        Data[("attendly_data · SQLite and private media")]
+        Models["Read-only InsightFace ONNX weights"]
+        Tunnel <-->|"HTTP to web:80"| Web
+        Web <-->|"Private Docker network"| API
+        API <--> Data
+        API --> Models
+    end
+    Clients <-->|"HTTPS"| Edge
+    Edge <-->|"Outbound tunnel connection"| Tunnel
 ```
 
-An initial pilot can colocate the API, database, and one recognition worker on a VM with persistent storage and backups. At larger scale, move to managed PostgreSQL and private S3-compatible storage. The existing code uses **SQLite, local files, and synchronous recognition**; deployment requires database migrations, durable worker jobs, a media-storage abstraction, TLS, secrets management, security hardening, backups, and real-classroom accuracy and resource testing. Burstable shared-CPU VMs can work for light intermittent testing but should not be assumed to provide sustained inference throughput.
-
-See [architecture, offline workflow, and deployment notes](docs/architecture-and-offline.md) for details and limitations.
+The named tunnel keeps the public hostname fixed when moving hosts. Move the private settings, model files, and data backup with the deployment. See [production installation](#production-installation) for the commands and [architecture notes](docs/architecture-and-offline.md#online-deployment) for the scale-out plan.
 
 ## Run locally
 
@@ -306,9 +307,86 @@ docs/                      # Architecture and deployment design
 run.sh                     # Local development launcher
 ```
 
-## Deployment status
+## Production installation
 
-The development launcher is not a production deployment. Hosting requires a production frontend build, HTTPS, correct proxy/hostname configuration, persistent database/media storage, unique credentials, backups, and recognition resource testing. A static frontend host alone cannot run the Python recognition backend. No cloud services, paid subscriptions, or public deployment are provisioned by this repository.
+Attendly uses **one Compose file** to pull and start the API, web app, and Cloudflare connector from GitHub Container Registry. The current release targets x64 Linux containers. On Windows, use Docker Desktop with the WSL 2 backend and start Docker before installing. The host needs internet access for the image pull and outbound access to Cloudflare on port `7844`. [Production release](https://github.com/devpratyushh/attendly-attendance/releases/tag/attendly-production-20261201) · [Docker Desktop for Windows](https://docs.docker.com/desktop/setup/install/windows-install/)
+
+The public hostname is **`attendly.devpratyush.cv`**. The hostname and named tunnel stay the same when you move the deployment. Docker stores the SQLite database and private media in the `attendly_data` volume. Keep the private configuration and data backup with the deployment.
+
+### Cloudflare setup (once)
+
+The existing `attendly` tunnel and published application route can be reused on a new host. If you need to recreate them, use **Networking → Tunnels** in Cloudflare, create a named tunnel, and add a **Published application** route for `attendly.devpratyush.cv`. Select service type **HTTP** and enter `web:80` so the origin is `http://web:80`. Visitors use HTTPS at the public hostname. Copy the connector token from the Docker setup command after `--token` and keep it private. [Cloudflare Tunnel setup](https://developers.cloudflare.com/tunnel/get-started/)
+
+### First install with PowerShell
+
+1. Download [Install-Attendly-Lab.ps1](https://github.com/devpratyushh/attendly-attendance/releases/download/attendly-tunnel-lab-20261125/Install-Attendly-Lab.ps1). In PowerShell, open the download folder and run:
+
+   ```powershell
+   .\Install-Attendly-Lab.ps1
+   ```
+
+   On Linux with PowerShell 7, run `pwsh -File ./Install-Attendly-Lab.ps1`.
+
+2. Enter `attendly.devpratyush.cv` without `https://`, the existing tunnel token, and a new administrator password of at least 16 characters. The script creates an `attendly/` folder, prepares `.env`, installs the weights, pulls the images, and starts the stack. It removes the bootstrap password from `.env` after startup. To supply an authorized model archive, pass `-WeightsZip <path>` or put `buffalo_l.zip` beside the installer. The installer otherwise downloads the official research weights. Arrange licensing for routine institutional attendance. [InsightFace model licensing](https://github.com/deepinsight/insightface#license)
+
+3. Open [the public health check](https://attendly.devpratyush.cv/api/healthz) and confirm it returns `{"status":"ok"}`. Then open [Attendly](https://attendly.devpratyush.cv) and sign in as `admin` with the password you chose. The [signed Android APK](https://github.com/devpratyushh/attendly-attendance/releases/download/attendly-production-20261201/Attendly-Android-production.apk) points to the same hostname and signs in with a teacher account.
+
+### First install with Docker Compose
+
+1. Download [attendly-compose.yaml](https://github.com/devpratyushh/attendly-attendance/releases/download/attendly-production-20261201/attendly-compose.yaml) and save it as `compose.yaml` in a private deployment folder.
+2. Put the authorized `buffalo_l` ONNX files under `model-store/models/buffalo_l/` in that folder. The application needs the detection, recognition, and 3D landmark models.
+3. Create a private `.env` beside `compose.yaml`. Fill in the token and a unique initial password of at least 16 characters.
+
+   ```dotenv
+   ATTENDLY_DOMAIN=attendly.devpratyush.cv
+   ATTENDLY_MODEL_STORE=./model-store
+   TUNNEL_TOKEN=
+   ADMIN_PASSWORD=
+   ```
+
+4. Start the stack. Compose fetches the pinned images on the first run.
+
+   ```sh
+   docker compose up -d --wait --wait-timeout 240
+   ```
+
+5. Check the public health endpoint and sign in as `admin`. Remove `ADMIN_PASSWORD` from `.env` after the account exists, then run the same Compose command again. Keep `.env` on the host with restricted access.
+
+### Restart or move to another host
+
+- **Same host:** Run `docker compose up -d --wait --wait-timeout 240` from the deployment folder. Compose reuses the data volume and existing accounts.
+- **New host:** Use the same Compose file, private `.env`, and model files. Restore the database and media before starting the new host. A fresh install would create its own database and admin account.
+
+To migrate, create an empty `backup/` directory beside the Compose file on the old host. Stop the old stack, then copy its data:
+
+```sh
+docker compose stop
+docker compose cp api:/var/lib/attendly/. ./backup/
+```
+
+Transfer the Compose file, `.env`, `model-store/`, and `backup/` to the new host using private storage. From the deployment folder on the new host, use a fresh data volume and run:
+
+```sh
+docker compose create api
+docker compose cp ./backup/. api:/var/lib/attendly/
+docker compose run --rm --no-deps --user root api chown -R 10001:10001 /var/lib/attendly
+docker compose up -d --wait --wait-timeout 240
+```
+
+Verify sign-in and attendance history at the same HTTPS address. Keep the old host stopped while the new host serves the named tunnel, so requests reach one copy of the database. If the original deployment used Compose flags such as `--env-file`, `-f`, or `-p`, use the same flags when stopping and backing up that deployment.
+
+### Check the tunnel
+
+If the public URL fails, run `docker compose ps` and `docker compose logs --tail 40 tunnel`. Check that Cloudflare shows the connector as healthy and that the published route uses `http://web:80`. If logs show repeated QUIC timeouts, the live deployment used HTTP/2 over TCP successfully. With the downloaded manifest saved as `compose.yaml`, this `compose.override.yaml` applies the same connector setting. Keep it with the Compose file when moving the host. [Cloudflare tunnel transport settings](https://developers.cloudflare.com/tunnel/reference/run-parameters/#protocol)
+
+```yaml
+services:
+  tunnel:
+    environment:
+      TUNNEL_TRANSPORT_PROTOCOL: http2
+```
+
+Apply it with `docker compose up -d --no-deps tunnel` and retry the public health check. For a prebuilt ZIP with the container images, see [the Windows x64 bundle](https://github.com/devpratyushh/attendly-attendance/releases/tag/attendly-tunnel-lab-20261125).
 
 ## Repository contents
 
