@@ -69,13 +69,13 @@ The service worker caches the application shell, not private API responses or bi
 
 ### Production deployment
 
-Attendly runs at [attendly.devpratyush.cv](https://attendly.devpratyush.cv). Cloudflare terminates public HTTPS and the named tunnel reaches Caddy over the Docker network. Caddy serves the React app and proxies the API and private media to one FastAPI process. That process runs the background recognition worker and stores SQLite and media in a persistent Docker volume.
+Attendly is running at [attendly.devpratyush.cv](https://attendly.devpratyush.cv) on a single Mac with Docker Desktop. Docker runs the three published Linux x64 images. Cloudflare serves public HTTPS, and the named tunnel connects over HTTP/2. Inside Docker, `cloudflared` forwards requests to Caddy at `http://web:80`. Caddy serves the React app and proxies the API and private media to FastAPI, which runs the recognition worker.
 
 ```mermaid
 flowchart TB
     Clients["Browsers, installed PWA, and Android teacher app"]
     Edge["Cloudflare HTTPS · attendly.devpratyush.cv"]
-    subgraph Host["Single Docker host"]
+    subgraph Host["Mac running Docker Desktop"]
         Tunnel["cloudflared · named tunnel"]
         Web["Caddy · React app and reverse proxy"]
         API["FastAPI · authentication, attendance, and recognition worker"]
@@ -87,10 +87,10 @@ flowchart TB
         API --> Models
     end
     Clients <-->|"HTTPS"| Edge
-    Edge <-->|"Outbound tunnel connection"| Tunnel
+    Edge <-->|"HTTP/2 tunnel over outbound TCP"| Tunnel
 ```
 
-The named tunnel keeps the public hostname fixed when moving hosts. Move the private settings, model files, and data backup with the deployment. See [production installation](#production-installation) for the commands and [architecture notes](docs/architecture-and-offline.md#online-deployment) for the scale-out plan.
+SQLite and private media live in the `attendly_data` Docker volume. The model weights are mounted read-only from the host. The tunnel uses an outbound connection, and the stack publishes no ports on the Mac. See [production installation](#production-installation) for setup and host migration.
 
 ## Run locally
 
@@ -377,7 +377,7 @@ Verify sign-in and attendance history at the same HTTPS address. Keep the old ho
 
 ### Check the tunnel
 
-If the public URL fails, run `docker compose ps` and `docker compose logs --tail 40 tunnel`. Check that Cloudflare shows the connector as healthy and that the published route uses `http://web:80`. If logs show repeated QUIC timeouts, the live deployment used HTTP/2 over TCP successfully. With the downloaded manifest saved as `compose.yaml`, this `compose.override.yaml` applies the same connector setting. Keep it with the Compose file when moving the host. [Cloudflare tunnel transport settings](https://developers.cloudflare.com/tunnel/reference/run-parameters/#protocol)
+If the public URL fails, run `docker compose ps` and `docker compose logs --tail 40 tunnel`. Check that Cloudflare shows the connector as healthy and that the published route uses `http://web:80`. The live connector uses HTTP/2 over TCP after repeated QUIC timeouts. With the downloaded manifest saved as `compose.yaml`, this `compose.override.yaml` applies the same connector setting. Keep it with the Compose file when moving the host. [Cloudflare tunnel transport settings](https://developers.cloudflare.com/tunnel/reference/run-parameters/#protocol)
 
 ```yaml
 services:

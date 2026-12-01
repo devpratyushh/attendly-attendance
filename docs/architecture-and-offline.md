@@ -103,23 +103,11 @@ Unfinalized server sessions are not automatically deleted, because the server ca
 
 ## Online deployment
 
-The live deployment uses three Compose services on one host. Cloudflare serves `attendly.devpratyush.cv` over HTTPS and connects through the named tunnel started by `cloudflared`. Caddy serves the React build and sends API and private media requests to FastAPI over a private Docker network. The deployment requires no inbound ports on the Docker host.
+The production stack is running on a single Mac with Docker Desktop under the Compose project `attendly-temporary-demonstration`. It runs the published Linux x64 `tunnel`, `web`, and `api` images. Cloudflare serves `attendly.devpratyush.cv` over HTTPS through the named `attendly` tunnel. The connector uses HTTP/2 over outbound TCP and forwards requests to `http://web:80` inside Docker. Caddy serves the React build and forwards API and private media requests to FastAPI on a private Docker network.
 
-FastAPI runs one bounded background recognition worker. SQLite holds accepted photos and job state until the worker commits their results. Pending work can resume after a restart. The persistent `attendly_data` volume holds the database and private media, while a read-only model directory supplies the InsightFace weights. A host migration restores this volume before starting the connector on the destination. See the [installation and migration steps](../README.md#production-installation).
+FastAPI runs a background recognition worker in the API process. SQLite stores accepted photos and job state until the worker commits their results. Pending work can resume after a restart. The volume `attendly-temporary-demonstration_attendly_data` is mounted at `/var/lib/attendly` and holds the database and private media. The host supplies the InsightFace ONNX weights through a read-only mount at `/opt/attendly-models`.
 
-### Scale-out plan
-
-A multi-host deployment would use versioned database migrations, PostgreSQL for shared records and job claims, private object storage for images, and separate workers for recognition. Let workers claim jobs transactionally and bound their concurrency so recognition load leaves capacity for login and student reads. Keep the public HTTPS origin so existing browser queues can continue to sync.
-
-Authorize uploads by teacher, class, occurrence, content type, size, and request ID. Store object keys in PostgreSQL and authorize reads through the API or short-lived signed URLs. Apply media lifecycle deletion after session commit. Shared storage and worker coordination are prerequisites for multiple API replicas.
-
-For a college, model academic terms, courses/subjects, sections, effective-dated enrollments, faculty teaching assignments, and actual scheduled lecture occurrences. Reference the canonical occurrence in attendance, and enforce one record per student/occurrence. Snapshot the relevant roster at the lecture's capture time so later enrollments do not rewrite history. Use soft-deleted identities and effective-dated memberships instead of deleting academic history when someone leaves. The current local account-removal workflow is not yet a college records-retention system. Define a controlled correction process with version checks and append-only audit entries for finalized attendance.
-
-Keep same-origin secure HttpOnly/SameSite session cookies, add login throttling and staff MFA, and integrate the institution's OIDC/SAML identity provider if available. Admin/class-teacher/teacher/student privileges stay enforced on the API and private media endpoints. Do not put administrator powers or bearer tokens into offline browser metadata. Add tenant/college scope before serving multiple institutions.
-
-Student and teacher portals must read the same committed database rows. The current student portal refreshes every 30 seconds while visible and on focus, plus manual refresh. Polling remains adequate for the current worker. SSE can be added later for committed updates. Never publish a "final" event before the database transaction succeeds.
-
-Before expanding to a wider rollout, validate backup restores, monitor resource and job failures, and review consent and retention with the institution. A multi-worker deployment also needs coordinated migrations and transaction locking.
+Browsers and the signed Android teacher app use the same public hostname. Sign-in and private media access are enforced by the API. The [production installation guide](../README.md#production-installation) describes how to run the stack and restore its data before moving the named tunnel to another host.
 
 ## Validation and honest limits
 
