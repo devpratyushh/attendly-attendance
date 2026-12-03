@@ -2,7 +2,7 @@
 
 College attendance management with role-based portals, face recognition, and persistent offline capture.
 
-[Production installation](#production-installation) · [User walkthrough](#user-walkthrough) · [Local setup](#run-locally) · [Architecture](docs/architecture-and-offline.md)
+[Production installation](#production-installation) · [User walkthrough](#user-walkthrough) · [Docker test setup](#test-with-docker) · [Local setup](#run-locally) · [Architecture](docs/architecture-and-offline.md)
 
 Attendly helps teachers capture a classroom, review uncertain matches, and finalize attendance. Students can see their own confirmed records and submit enrollment photos; administrators and class teachers manage the school community.
 
@@ -91,6 +91,31 @@ flowchart TB
 ```
 
 SQLite and private media live in the `attendly_data` Docker volume. The model weights are mounted read-only from the host. The tunnel uses an outbound connection, and the stack publishes no ports on the Mac. See [production installation](#production-installation) for setup and host migration.
+
+## Test with Docker
+
+Run these commands in Bash or Git Bash on a machine with Docker Compose. On Windows, start Docker Desktop in Linux container mode.
+
+```sh
+mkdir -p ~/opensource
+cd ~/opensource
+git clone https://github.com/devpratyushh/attendly-attendance.git
+cd attendly-attendance
+cp deploy/test.env.example .env.test
+docker compose --env-file .env.test -f compose.test.yaml up -d --wait
+```
+
+Open [http://localhost:8080](http://localhost:8080) and sign in through the **Administrator** portal. The sample username is `admin` and the sample password is `Attendly-Local-Test-Only-2026`. Use these credentials only in this localhost test stack with synthetic data. If port 8080 is occupied, change `ATTENDLY_TEST_PORT` in `.env.test`.
+
+Compose pulls the pinned web and API images from the production release. The test stack binds to localhost, uses its own Docker volume, and starts without a domain, Cloudflare token, or model download. It supports testing sign-in and the web interface. To test face recognition, put your authorized model files under `.attendly-test-models/models/buffalo_l/` and set `ATTENDLY_TEST_PRELOAD_MODEL=1` before running Compose again.
+
+Verify the stack at [http://localhost:8080/api/healthz](http://localhost:8080/api/healthz). To stop the stack and keep its test data, run:
+
+```sh
+docker compose --env-file .env.test -f compose.test.yaml stop
+```
+
+The shared deployment at [attendly.devpratyush.cv](https://attendly.devpratyush.cv) has its own private credentials. See [production installation](#production-installation) for the named tunnel and existing data.
 
 ## Run locally
 

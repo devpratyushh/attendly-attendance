@@ -1,0 +1,53 @@
+name: attendly-test
+
+services:
+  api:
+    image: ghcr.io/devpratyushh/attendly-attendance/api@sha256:bb01ddf844b25667d34fad72ca6eb8f2fd008c1cf98cca090ae2c1b17918f8d7
+    platform: linux/amd64
+    environment:
+      ATTENDLY_ENV: production
+      ATTENDLY_DATA_DIR: /var/lib/attendly
+      ATTENDLY_MODEL_DIR: /opt/attendly-models
+      ATTENDLY_PRELOAD_MODEL: ${ATTENDLY_TEST_PRELOAD_MODEL:-0}
+      ATTENDLY_ORIGINS: ""
+      ADMIN_USERNAME: ${ATTENDLY_TEST_ADMIN_USERNAME:-admin}
+      ADMIN_PASSWORD: ${ATTENDLY_TEST_ADMIN_PASSWORD:?Copy deploy/test.env.example to .env.test}
+    networks:
+      - backend
+    volumes:
+      - attendly_test_data:/var/lib/attendly
+      - type: bind
+        source: ${ATTENDLY_TEST_MODEL_STORE:-./.attendly-test-models}
+        target: /opt/attendly-models
+        read_only: true
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/api/healthz', timeout=2).close()"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  web:
+    image: ghcr.io/devpratyushh/attendly-attendance/web@sha256:44c6525d68bc12faaa4abb97d72ca8c3977b5c9c34618c8fa30bb69ebda4dbb3
+    platform: linux/amd64
+    environment:
+      ATTENDLY_DOMAIN: ":80"
+    ports:
+      - "127.0.0.1:${ATTENDLY_TEST_PORT:-8080}:80"
+    networks:
+      - default
+      - backend
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/api/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 6
+
+networks:
+  backend:
+    internal: true
+
+volumes:
+  attendly_test_data:

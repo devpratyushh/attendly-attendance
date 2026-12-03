@@ -14,6 +14,7 @@ backend/data/
 *.key
 
 # Dependencies, builds, and model downloads
+.attendly-test-models/
 venv/
 .venv/
 node_modules/
