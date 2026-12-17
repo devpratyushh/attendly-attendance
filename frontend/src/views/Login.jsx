@@ -30,6 +30,10 @@ export default function Login({ onLogin, portal = 'student', onPortalChange }) {
         <button className="btn btn-primary btn-full login-submit" disabled={busy}>{busy ? 'Signing in…' : 'Sign in'}<Icon name="arrow" size={18}/></button>
       </form>
       <div className="login-help"><Icon name="shield" size={16}/><p>Accounts are provided by your school.<br/>Need access? Contact your class teacher or admin.</p></div>
+      <div className="android-downloads" aria-label="Android app downloads">
+        <a href="/downloads/attendly-student.apk" download>Student APK</a>
+        <a href="/downloads/attendly-teacher.apk" download>Teacher APK</a>
+      </div>
       <button className="admin-link" onClick={() => changePortal(portal === 'admin' ? 'student' : 'admin')}>{portal === 'admin' ? '← Back to student & teacher sign in' : 'Administrator sign in'}{portal !== 'admin' && <Icon name="arrow" size={14}/>}</button>
     </div><div className="login-bottom">One school. One connected workspace.</div></section>
   </div>;

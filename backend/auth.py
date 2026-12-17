@@ -8,6 +8,7 @@ from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from pydantic import BaseModel, Field
+from settings import PRODUCTION
 from sqlalchemy.orm import Session as DBSession
 from models import (get_db, SessionLocal, User, LoginSession, Student, Classroom,
                     SubjectAssignment, Session as AttendanceSession, PendingBiometric)
@@ -30,10 +31,17 @@ def verify_password(password, stored):
 
 def ensure_admin():
     with SessionLocal() as db:
-        if not db.query(User).filter(User.role == "admin").first():
-            db.add(User(username=os.getenv("ADMIN_USERNAME", "admin").lower(), name="Administrator",
-                        role="admin", password_hash=hash_password(os.getenv("ADMIN_PASSWORD", "Admin@12345"))))
-            db.commit()
+        admins = db.query(User).filter(User.role == "admin")
+        if admins.first():
+            if PRODUCTION and any(verify_password("Admin@12345", admin.password_hash) for admin in admins):
+                raise RuntimeError("Change the development administrator password before starting production")
+            return
+        password = os.getenv("ADMIN_PASSWORD")
+        if PRODUCTION and (not password or not 16 <= len(password) <= 200 or not password.strip()):
+            raise RuntimeError("Set ADMIN_PASSWORD to a unique password of 16–200 characters for production bootstrap")
+        db.add(User(username=os.getenv("ADMIN_USERNAME", "admin").lower(), name="Administrator",
+                    role="admin", password_hash=hash_password(password if password is not None else "Admin@12345")))
+        db.commit()
 
 
 def managed_classes(db, user):
@@ -127,7 +135,7 @@ async def authorize(request: Request, db: DBSession = Depends(get_db)):
         trusted_origins = os.getenv("ATTENDLY_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000").split(",")
         if origin and urlsplit(origin).netloc != request.headers.get("host") and origin not in trusted_origins:
             raise HTTPException(403, "Request origin is not allowed")
-    if path == "/api/auth/login":
+    if path in ("/api/auth/login", "/api/healthz"):
         return
     user = current_user(request, db)
     db.info["user"] = user
@@ -188,7 +196,7 @@ def login(data: LoginInput, request: Request, response: Response, db: DBSession 
                         expires_at=datetime.utcnow() + timedelta(hours=12)))
     db.commit()
     response.set_cookie(COOKIE, token, httponly=True, samesite="strict", max_age=43200,
-                        secure=request.url.scheme == "https")
+                        secure=PRODUCTION or request.url.scheme == "https")
     response.headers["Cache-Control"] = "no-store"
     return user_data(db, user)
 

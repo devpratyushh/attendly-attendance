@@ -1,11 +1,14 @@
 """Account provisioning, class teacher appointments, and teaching assignments."""
+import csv
+import io
 import shutil
 from pathlib import Path
 from typing import Literal, Optional
-from fastapi import APIRouter, Depends, HTTPException
-from pydantic import BaseModel, Field
+from fastapi import APIRouter, Depends, HTTPException, Form, UploadFile
+from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy.orm import Session as DBSession
 from sqlalchemy import func, case
+from sqlalchemy.exc import IntegrityError
 from models import (get_db, User, Student, Classroom, SubjectAssignment, LoginSession,
                     Session as AttendanceSession, BiometricLog, AttendanceRecord)
 from auth import hash_password, managed_classes, require_manager, visible_class_ids, user_data
@@ -19,7 +22,12 @@ def admin_only(db):
         raise HTTPException(403, "Only the admin can manage staff and classes")
 
 
-class AccountInput(BaseModel):
+class AppointmentInput(BaseModel):
+    subject_name: str = Field(default="", max_length=100)
+    subject_code: str = Field(default="", max_length=30)
+
+
+class AccountInput(AppointmentInput):
     username: str = Field(min_length=3, max_length=80, pattern=r"^[a-zA-Z0-9_.-]+$")
     name: str = Field(min_length=1, max_length=100)
     password: str = Field(min_length=8, max_length=200)
@@ -27,6 +35,7 @@ class AccountInput(BaseModel):
     roll_no: Optional[str] = Field(default=None, max_length=20, pattern=r"^[a-zA-Z0-9_-]+$")
     email: str = Field(default="", max_length=100)
     class_id: Optional[int] = None
+    in_charge_class_id: Optional[int] = Field(default=None, gt=0)
 
 
 @router.get("/overview")
@@ -69,11 +78,22 @@ def overview(db: DBSession = Depends(get_db)):
 
 @router.post("/users", status_code=201)
 def create_user(data: AccountInput, db: DBSession = Depends(get_db)):
+    if data.role == "teacher":
+        admin_only(db)
+    user = stage_account(db, data)
+    db.commit()
+    return user_data(db, user)
+
+
+def stage_account(db, data):
     if not data.name.strip():
         raise HTTPException(400, "Full name is required")
     if data.role == "teacher":
-        admin_only(db)
+        if data.in_charge_class_id is not None and not db.get(Classroom, data.in_charge_class_id):
+            raise HTTPException(404, "Class not found")
     else:
+        if data.in_charge_class_id is not None:
+            raise HTTPException(400, "Only teachers can be appointed as class in-charge")
         classroom = db.get(Classroom, data.class_id) if data.class_id else None
         if not classroom:
             raise HTTPException(400, "Choose a class for the student")
@@ -94,8 +114,63 @@ def create_user(data: AccountInput, db: DBSession = Depends(get_db)):
     user = User(username=username, name=data.name.strip(), role=data.role,
                 password_hash=hash_password(data.password), student_id=student.id if student else None)
     db.add(user)
-    db.commit()
-    return user_data(db, user)
+    if data.in_charge_class_id is not None:
+        db.flush()
+        appointed = db.query(Classroom).filter(
+            Classroom.id == data.in_charge_class_id,
+            Classroom.class_teacher_id.is_(None),
+        ).update({Classroom.class_teacher_id: user.id})
+        if not appointed:
+            db.rollback()
+            raise HTTPException(409, "This class already has an in-charge. Change the appointment in Classes.")
+        stage_subject(db, data.in_charge_class_id, user.id, data.subject_name, data.subject_code)
+    db.flush()
+    return user
+
+
+@router.post("/users/import", status_code=201)
+def import_accounts(class_id: int = Form(...), role: Literal["teacher", "student"] = Form(...),
+                    file: UploadFile = ..., db: DBSession = Depends(get_db)):
+    actor = db.info["user"]
+    if actor.role != "teacher" or class_id not in managed_classes(db, actor):
+        raise HTTPException(403, "Only the appointed class in-charge can import accounts for this class")
+    raw = file.file.read(256 * 1024 + 1)
+    if len(raw) > 256 * 1024:
+        raise HTTPException(413, "Choose a CSV smaller than 256 KB")
+    required = {"name", "username", "password"}
+    if role == "student":
+        required.add("roll_no")
+    allowed = required | ({"email"} if role == "student" else set())
+    try:
+        reader = csv.DictReader(io.StringIO(raw.decode("utf-8-sig"), newline=""), strict=True)
+        headers = reader.fieldnames or []
+        if not required.issubset(headers) or set(headers) - allowed or len(headers) != len(set(headers)):
+            raise HTTPException(422, "Expected columns: " + ", ".join(sorted(required))
+                                + (" (optional: email)" if role == "student" else ""))
+        count = 0
+        for row in reader:
+            if count >= 200:
+                raise HTTPException(422, "Import at most 200 accounts per file")
+            if None in row or None in row.values():
+                raise HTTPException(422, f"Line {reader.line_num}: column count differs from header")
+            try:
+                account = AccountInput(**row, role=role, class_id=class_id if role == "student" else None)
+                stage_account(db, account)
+            except ValidationError as exc:
+                issue = exc.errors()[0]
+                raise HTTPException(422, f"Line {reader.line_num}, {issue['loc'][0]}: {issue['msg']}") from exc
+            except HTTPException as exc:
+                raise HTTPException(exc.status_code, f"Line {reader.line_num}: {exc.detail}") from exc
+            count += 1
+        if not count:
+            raise HTTPException(422, "The CSV has no account rows")
+        db.commit()
+    except (UnicodeError, csv.Error) as exc:
+        raise HTTPException(422, "Choose a valid UTF-8 CSV file") from exc
+    except IntegrityError as exc:
+        db.rollback()
+        raise HTTPException(409, "A username or roll number is already in use") from exc
+    return {"created": count}
 
 
 @router.delete("/users/{user_id}")
@@ -150,7 +225,7 @@ def reset_password(user_id: int, data: ResetInput, db: DBSession = Depends(get_d
     return {"message": "Password reset; existing sessions signed out"}
 
 
-class ClassroomInput(BaseModel):
+class ClassroomInput(AppointmentInput):
     name: str = Field(min_length=1, max_length=100)
     class_teacher_id: Optional[int] = None
 
@@ -173,6 +248,9 @@ def create_class(data: ClassroomInput, db: DBSession = Depends(get_db)):
         raise HTTPException(409, "That class already exists")
     classroom = Classroom(name=name, class_teacher_id=data.class_teacher_id)
     db.add(classroom)
+    if data.class_teacher_id:
+        db.flush()
+        stage_subject(db, classroom.id, data.class_teacher_id, data.subject_name, data.subject_code)
     db.commit()
     return {"id": classroom.id, "name": classroom.name}
 
@@ -209,20 +287,24 @@ def assignment_data(db, a):
             "subject_name": a.subject_name, "subject_code": a.subject_code}
 
 
+def stage_subject(db, class_id, teacher_id, subject_name, subject_code):
+    name, code = subject_name.strip(), subject_code.strip().upper()
+    if not name or not code:
+        raise HTTPException(400, "Subject name and code are required")
+    if db.query(SubjectAssignment).filter_by(class_id=class_id, subject_code=code).first():
+        raise HTTPException(409, "This subject is already assigned in the class")
+    assignment = SubjectAssignment(class_id=class_id, teacher_id=teacher_id, subject_name=name, subject_code=code)
+    db.add(assignment)
+    return assignment
+
+
 @router.post("/assignments", status_code=201)
 def create_assignment(data: AssignmentInput, db: DBSession = Depends(get_db)):
-    if not data.subject_name.strip() or not data.subject_code.strip():
-        raise HTTPException(400, "Subject name and code are required")
     if not db.get(Classroom, data.class_id):
         raise HTTPException(404, "Class not found")
     require_manager(db, data.class_id)
     validate_teacher(db, data.teacher_id)
-    if db.query(SubjectAssignment).filter(SubjectAssignment.class_id == data.class_id,
-                                          SubjectAssignment.subject_code == data.subject_code.strip().upper()).first():
-        raise HTTPException(409, "This subject is already assigned in the class")
-    assignment = SubjectAssignment(class_id=data.class_id, teacher_id=data.teacher_id,
-                                   subject_name=data.subject_name.strip(), subject_code=data.subject_code.strip().upper())
-    db.add(assignment)
+    assignment = stage_subject(db, data.class_id, data.teacher_id, data.subject_name, data.subject_code)
     db.commit()
     return assignment_data(db, assignment)
 

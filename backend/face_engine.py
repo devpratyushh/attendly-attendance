@@ -8,6 +8,7 @@ import cv2
 from insightface.app import FaceAnalysis
 from insightface.app.common import Face
 from threading import RLock
+from typing import Union
 from detection_geometry import detection_windows, merge_detections
 import settings
 from settings import FACE_MODEL_NAME, FACE_DET_SIZE
@@ -42,15 +43,24 @@ def get_face_app() -> FaceAnalysis:
     with _face_lock:
         if _face_app is None:
             logger.info("Loading InsightFace model '%s'...", FACE_MODEL_NAME)
-            _face_app = FaceAnalysis(name=FACE_MODEL_NAME,
-                                     allowed_modules=['detection', 'recognition', 'landmark_3d_68'],
-                                     providers=["CPUExecutionProvider"])
-            _face_app.prepare(ctx_id=-1, det_size=FACE_DET_SIZE)
+            model_path = os.path.join(settings.MODEL_DIR, "models", FACE_MODEL_NAME)
+            if settings.PRODUCTION and not os.path.isdir(model_path):
+                raise RuntimeError(f"Install the authorized {FACE_MODEL_NAME} model package in {model_path}")
+            modules = ["detection", "recognition", "landmark_3d_68"]
+            model = FaceAnalysis(name=FACE_MODEL_NAME, root=settings.MODEL_DIR,
+                                 allowed_modules=modules,
+                                 providers=["CPUExecutionProvider"])
+            if settings.PRODUCTION:
+                missing = sorted(set(modules) - model.models.keys())
+                if missing:
+                    raise RuntimeError(f"The {FACE_MODEL_NAME} model package is missing: {', '.join(missing)}")
+            model.prepare(ctx_id=-1, det_size=FACE_DET_SIZE)
+            _face_app = model
             logger.info("InsightFace model loaded successfully.")
     return _face_app
 
 
-def detect_faces(image_path: str, policy=None):
+def detect_faces(source: Union[str, np.ndarray], policy=None):
     """
     Detect all faces in an image.
     Returns list of dicts: {bbox, embedding, face_image}
@@ -58,9 +68,9 @@ def detect_faces(image_path: str, policy=None):
     """
     app = get_face_app()
 
-    img = cv2.imread(image_path)
+    img = source if isinstance(source, np.ndarray) else cv2.imread(source)
     if img is None:
-        return None, f"Cannot read image: {image_path}"
+        return None, f"Cannot read image: {source}"
 
     h, w = img.shape[:2]
     # Detect on the whole image plus overlapping crops for large classrooms.
@@ -85,7 +95,7 @@ def detect_faces(image_path: str, policy=None):
                     model.get(img, face)
             faces.append(face)
     if not faces:
-        return [], f"No faces detected in: {os.path.basename(image_path)}"
+        return [], "No faces detected in the photo"
 
     policy = policy or settings.recognition_policy()
     results = []
@@ -110,26 +120,29 @@ def detect_faces(image_path: str, policy=None):
     return results, None
 
 
-def extract_single_face_embedding(image_path: str, *, allow_quality_override=False):
-    """
-    Extract embedding from an image that should contain exactly one face.
-    Returns (embedding_ndarray, None) on success.
-    Returns (None, error_message) on failure.
-    """
+def inspect_enrollment_photo(image_path: str):
+    """Return a usable embedding, any extraction error, and individual quality flags."""
     faces, error = detect_faces(image_path)
     if faces is None:
-        return None, error
-    if len(faces) == 0:
-        return None, f"No face detected in {os.path.basename(image_path)}"
+        return None, error, []
+    if not faces:
+        return None, "No face detected. Keep your full face in view.", []
     if len(faces) > 1:
-        return None, f"Multiple faces ({len(faces)}) detected in {os.path.basename(image_path)}, expected exactly 1"
+        return None, f"Detected {len(faces)} faces. Make sure only your face is in view.", []
 
-    if not allow_quality_override and not faces[0]["quality"]["accepted"]:
-        return None, "Retake this enrollment photo: " + ", ".join(faces[0]["quality"]["reasons"])
-    embedding = np.asarray(faces[0]["embedding"], dtype=np.float32)
+    face = faces[0]
+    reasons = face["quality"]["reasons"]
+    embedding = np.asarray(face["embedding"], dtype=np.float32)
     if embedding.ndim != 1 or not embedding.size or not np.isfinite(embedding).all() or np.linalg.norm(embedding) <= 1e-12:
-        return None, "Could not compute a usable face embedding from this photo"
-    return embedding, None
+        return None, "Could not compute a usable face embedding from this photo", reasons
+    return embedding, None, reasons
+
+
+def extract_single_face_embedding(image_path: str, *, allow_quality_override=False):
+    embedding, error, reasons = inspect_enrollment_photo(image_path)
+    if reasons and not allow_quality_override:
+        return None, "Retake this enrollment photo: " + ", ".join(reasons)
+    return embedding, error
 
 
 def cosine_similarity(emb1: np.ndarray, emb2: np.ndarray) -> float:
@@ -147,18 +160,16 @@ def match_face_to_students(face_embedding, student_embeddings, match_threshold=N
     return match_faces([{"embedding": face_embedding, "quality": {"accepted": True, "reasons": []}}], student_embeddings, policy)[0]
 
 
-def annotate_class_photo(image_path: str, detections: list, output_path: str):
+def annotate_class_photo(image: np.ndarray, detections: list, output_path: str):
     """
     Draw labeled bounding boxes on a class photo.
 
     Args:
-        image_path: Path to the original class photo.
+        image: Decoded original class photo.
         detections: list of dicts with bbox, label, status, confidence.
         output_path: Where to save the annotated image.
     """
-    img = cv2.imread(image_path)
-    if img is None:
-        return
+    img = image.copy()
 
     for det in detections:
         bbox = det["bbox"]
@@ -188,15 +199,11 @@ def annotate_class_photo(image_path: str, detections: list, output_path: str):
         cv2.rectangle(img, (bbox[0], y_text - text_h - 5), (bbox[0] + text_w + 4, y_text + 3), color, -1)
         cv2.putText(img, text, (bbox[0] + 2, y_text - 2), font, font_scale, (255, 255, 255), thickness)
 
-    cv2.imwrite(output_path, img)
+    return cv2.imwrite(output_path, img)
 
 
-def save_face_crop(image_path: str, bbox: list, output_path: str):
+def save_face_crop(img: np.ndarray, bbox: list, output_path: str):
     """Save a cropped face region from an image."""
-    img = cv2.imread(image_path)
-    if img is None:
-        return False
-
     h, w = img.shape[:2]
     x1 = max(0, bbox[0] - 15)
     y1 = max(0, bbox[1] - 15)

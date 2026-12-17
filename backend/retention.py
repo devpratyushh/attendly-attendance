@@ -4,7 +4,7 @@ import os
 import shutil
 from datetime import datetime, timedelta
 from pathlib import Path
-from models import SessionLocal, Session, ClassPhoto, AttendanceRecord
+from models import SessionLocal, Session, ClassPhoto, AttendanceRecord, PhotoRecognitionJob
 from settings import SESSIONS_DIR
 
 
@@ -26,6 +26,7 @@ def cleanup_media(now=None, dry_run=False):
                 continue
             if folder.is_dir():
                 shutil.rmtree(folder)
+            db.query(PhotoRecognitionJob).filter_by(session_id=session.id).delete()
             for photo in db.query(ClassPhoto).filter(ClassPhoto.session_id == session.id):
                 photo.analysis_json = None  # Contains face vectors: retire those too.
             for record in db.query(AttendanceRecord).filter(AttendanceRecord.session_id == session.id):

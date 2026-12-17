@@ -101,3 +101,5 @@ PORT = 8000
 # ── InsightFace model ─────────────────────────────────────────────
 FACE_MODEL_NAME = "buffalo_l"
 FACE_DET_SIZE = (640, 640)
+PRODUCTION = os.getenv("ATTENDLY_ENV") == "production"
+MODEL_DIR = os.path.expanduser(os.getenv("ATTENDLY_MODEL_DIR", "~/.insightface"))

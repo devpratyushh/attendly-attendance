@@ -1,31 +1,21 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useCallback } from 'react';
 import { api } from '../api';
 import Icon from './Icon';
+import { useDeviceResource } from '../offline/useDeviceResource';
 
-export default function SessionHistory({ onResume, sessionId, onSelectSession, onBack }) {
-  const [sessions, setSessions] = useState([]);
-  const [loading, setLoading] = useState(true);
+export default function SessionHistory({ owner, onResume, sessionId, onSelectSession, onBack }) {
   const [localSelected, setSelectedSession] = useState(null);
-  const [detail, setDetail] = useState(null);
-  const [detailLoading, setDetailLoading] = useState(false);
-  const [error, setError] = useState('');
-
-  useEffect(() => {
-    api.getSessions().then(data => {
-      setSessions(data);
-      setLoading(false);
-    }).catch(e => { setError(e.message); setLoading(false); });
-  }, []);
-
+  const resource=useDeviceResource(owner,'sessions',api.getSessions);
+  const sessions=resource?.data || [];
   const selectedSession=sessionId || localSelected?.session_id;
-  useEffect(()=>{
-    if(!selectedSession)return;
-    let active=true;
-    api.getSession(selectedSession).then(value=>{if(active){setDetail(value);setDetailLoading(false);setError('');}}).catch(e=>{if(active){setError(e.message);setDetailLoading(false);}});
-    return()=>{active=false;};
-  },[selectedSession]);
+  const loadDetail=useCallback(()=>api.getSession(selectedSession),[selectedSession]);
+  const selected=useDeviceResource(owner,selectedSession?`session:${selectedSession}`:null,loadDetail);
+  const detail=selected?.data;
+  const loading=!resource;
+  const detailLoading=Boolean(selectedSession && !selected);
+  const error=resource?.error || selected?.error;
   const handleSelect=session=>{if(onSelectSession)onSelectSession(session);else setSelectedSession(session);};
-  const goBack=()=>{setSelectedSession(null);setDetail(null);setError('');onBack?.();};
+  const goBack=()=>{setSelectedSession(null);onBack?.();};
 
   if (error) return <div className="notice error" role="alert">{error}</div>;
   if (loading || detailLoading || (selectedSession && detail?.session_id!==selectedSession)) {

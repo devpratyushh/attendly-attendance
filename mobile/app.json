@@ -1,0 +1,28 @@
+{
+  "expo": {
+    "name": "Attendly",
+    "slug": "attendly-mobile",
+    "version": "1.0.0",
+    "icon": "./icon.png",
+    "android": {
+      "package": "app.attendly.mobile",
+      "allowBackup": false
+    },
+    "plugins": [
+      "expo-camera",
+      "expo-secure-store",
+      [
+        "expo-sqlite",
+        {
+          "useSQLCipher": true
+        }
+      ],
+      "expo-build-properties"
+    ],
+    "splash": {
+      "image": "./icon.png",
+      "resizeMode": "contain",
+      "backgroundColor": "#f5f6f2"
+    }
+  }
+}

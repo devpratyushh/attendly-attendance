@@ -1,6 +1,8 @@
 import React, { useState, useRef, useEffect, useCallback } from 'react';
 import { api } from '../api';
-import { latestBiometricUpdates } from '../offline/biometrics';
+import BiometricQualityNotes from './BiometricQualityNotes';
+import { biometricStatusChanged, latestBiometricUpdates } from '../offline/biometrics';
+import { PhotoUploadProgress } from './UploadProgress';
 
 const STEPS = [
   { type: 'front', label: 'Look straight at the camera', hint: 'Keep your head upright and your whole face inside the oval.', arrow: '•' },
@@ -15,6 +17,7 @@ export default function UpdateBiometric({ student }) {
   const [step, setStep] = useState(-1); // -1 = intro, 0-2 = capturing, 3 = reviewing
   const [captures, setCaptures] = useState({ front: null, left: null, right: null });
   const [submitting, setSubmitting] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState(null);
   const [result, setResult] = useState(null);
   const [error, setError] = useState(null);
   const [statusNotice, setStatusNotice] = useState('');
@@ -37,12 +40,15 @@ export default function UpdateBiometric({ student }) {
     return () => Object.values(urls).forEach(url=>URL.revokeObjectURL(url));
   }, [captures]);
 
-  // Load existing pending status
   useEffect(() => {
-    if (student) {
-      api.getBiometricStatus(student.roll_no).then(setPendingStatus).catch(() => {});
-    }
-  }, [student]);
+    let active = true;
+    api.getBiometricStatus(student.roll_no).then(status => {
+      if (active) setPendingStatus(status);
+    }).catch(() => {
+      if (active) setStatusNotice('Could not load review status. Reopen this page to try again.');
+    });
+    return () => { active = false; };
+  }, [student.roll_no]);
 
   const stopCamera = useCallback(() => {
     if (streamRef.current) {
@@ -155,8 +161,10 @@ export default function UpdateBiometric({ student }) {
   };
 
   const handleSubmit = async () => {
+    if (submitting) return;
     if(STEPS.some(s=>!captures[s.type]?.size)) { setError('Capture all three photos before submitting.'); return; }
     setSubmitting(true);
+    setUploadProgress(null);
     setError(null);
     setStatusNotice('');
     try {
@@ -164,13 +172,14 @@ export default function UpdateBiometric({ student }) {
       const leftFile = new File([captures.left], 'left.jpg', { type: 'image/jpeg' });
       const rightFile = new File([captures.right], 'right.jpg', { type: 'image/jpeg' });
 
-      const res = await api.submitBiometricUpdate(student.roll_no, frontFile, leftFile, rightFile);
+      const res = await api.submitBiometricUpdate(student.roll_no, frontFile, leftFile, rightFile, setUploadProgress);
+      biometricStatusChanged();
       setResult(res);
       setStep(-1); setCaptures({front:null,left:null,right:null});
       // Refresh status
       const status = await api.getBiometricStatus(student.roll_no).catch(()=>null);
       if(status) setPendingStatus(status);
-      else setStatusNotice('Your photos were submitted successfully. Reopen this page to refresh their review status.');
+      else setStatusNotice('Reopen this page to refresh your review status.');
     } catch (err) {
       setError(err.message);
     }
@@ -218,22 +227,28 @@ export default function UpdateBiometric({ student }) {
               <span className="text-sm">{recentRejected.length} photo(s) rejected</span>
             </div>
           )}
-          {latest.filter(p=>p.validation?.status==='needs_retake' && p.status==='pending').map(p=><p className="form-hint mt-2" key={p.id}>{p.photo_type}: {p.validation.message} Your submission is pending review, not rejected.</p>)}
-          {recentRejected.map(p=><p className="form-hint mt-2" key={p.id}>{p.photo_type}: {p.review_note || 'Your teacher requested a replacement photo.'}</p>)}
+          {latest.map(photo => (photo.validation || photo.status === 'rejected') && (
+            <div className="mt-2" key={photo.id}>
+              <strong className="text-sm">{photo.photo_type}</strong>
+              {photo.status === 'rejected' && <p className="form-hint">{photo.review_note || 'Please submit a replacement photo.'}</p>}
+              <BiometricQualityNotes validation={photo.validation} expanded={photo.validation?.status !== 'ready'}/>
+            </div>
+          ))}
         </div>
       )}
 
       {result && (
-        <div className="card mb-3" style={{ borderColor: 'var(--success)' }}>
-          <div className="flex items-center gap-2">
-            <span style={{ fontSize: '1.5rem' }}></span>
-            <div>
-              <div style={{ fontWeight: 600 }}>Photos Submitted!</div>
-              <div className="text-sm text-muted">
-                {result.accepted.length} photos are pending class teacher or admin approval. Your current biometric stays active until approved.
-              </div>
+        <div className="card mb-3" role="status">
+          <strong>Photo submission results</strong>
+          <p className="text-sm text-muted">
+            {result.accepted.length} awaiting review · {result.errors.length} automatically rejected
+          </p>
+          {statusNotice && [...result.errors, ...result.warnings].map(photo => (
+            <div className="mt-2" key={photo.photo_type}>
+              <p className="form-hint">{photo.photo_type}: {photo.message}</p>
+              {!!photo.notes?.length && <BiometricQualityNotes validation={photo} expanded/>}
             </div>
-          </div>
+          ))}
         </div>
       )}
 
@@ -311,8 +326,9 @@ export default function UpdateBiometric({ student }) {
               </div>
             ))}
           </div>
+          {submitting && <PhotoUploadProgress progress={uploadProgress} label="Uploading enrollment photos" processing="Photos uploaded. Checking their quality…"/>}
           <div className="flex gap-2 mt-3">
-            <button className="btn btn-secondary" style={{ flex: 1 }} onClick={handleRetake}>
+            <button className="btn btn-secondary" style={{ flex: 1 }} disabled={submitting} onClick={handleRetake}>
               Retake
             </button>
             <button
@@ -321,7 +337,7 @@ export default function UpdateBiometric({ student }) {
               onClick={handleSubmit}
               disabled={submitting}
             >
-              {submitting ? 'Submitting...' : 'Submit'}
+              {submitting ? 'Submitting…' : 'Submit photos'}
             </button>
           </div>
         </div>

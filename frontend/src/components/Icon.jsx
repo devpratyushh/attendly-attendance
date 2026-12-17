@@ -1,5 +1,6 @@
 export default function Icon({ name, size = 20, ...props }) {
   const paths = {
+    install: <><path d="M12 3v12m-4-4 4 4 4-4M5 16v5h14v-5"/></>,
     search: <><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/></>,
     calendar: <><rect x="3" y="5" width="18" height="16" rx="3"/><path d="M7 3v4m10-4v4M3 11h18m-12 4h.01M15 15h.01"/></>,
     chevron: <path d="m14 6-6 6 6 6"/>,

@@ -6,7 +6,7 @@ from sqlalchemy import (
     create_engine, Column, Integer, String, Float, Text, DateTime, Boolean,
     ForeignKey, LargeBinary, inspect, text
 )
-from sqlalchemy.orm import declarative_base, relationship, sessionmaker
+from sqlalchemy.orm import declarative_base, deferred, relationship, sessionmaker
 from datetime import datetime, timezone
 import os
 from settings import DB_PATH, DATA_DIR
@@ -104,6 +104,21 @@ class ClassPhoto(Base):
     client_photo_id = Column(String(100), nullable=True)
 
     session = relationship("Session", back_populates="class_photos")
+
+
+class PhotoRecognitionJob(Base):
+    """Persist accepted classroom frames until recognition commits its receipt."""
+    __tablename__ = "photo_recognition_jobs"
+
+    id = Column(Integer, primary_key=True)
+    session_id = Column(Integer, ForeignKey("sessions.id"), nullable=False, index=True)
+    client_photo_id = Column(String(100), nullable=True)
+    content_hash = Column(String(64), nullable=False)
+    content = deferred(Column(LargeBinary))
+    status = Column(String(20), nullable=False, index=True, default="queued")
+    photo_id = Column(Integer, ForeignKey("class_photos.id"), nullable=True)
+    error_status = Column(Integer, nullable=True)
+    error_detail = Column(Text, nullable=True)
 
 
 class AttendanceRecord(Base):

@@ -1,0 +1,61 @@
+services:
+  web:
+    build:
+      context: .
+      target: web
+    restart: unless-stopped
+    environment:
+      ATTENDLY_DOMAIN: ${ATTENDLY_DOMAIN:?Set the Attendly hostname}
+    ports:
+      - "${ATTENDLY_BIND_ADDRESS:-0.0.0.0}:${ATTENDLY_HTTP_PORT:-80}:80"
+      - "${ATTENDLY_BIND_ADDRESS:-0.0.0.0}:${ATTENDLY_HTTPS_PORT:-443}:443"
+    networks:
+      - ingress
+      - backend
+    volumes:
+      - tls_data:/data
+      - caddy_config:/config
+    depends_on:
+      api:
+        condition: service_healthy
+
+  api:
+    build:
+      context: .
+      target: api
+    restart: unless-stopped
+    environment:
+      ATTENDLY_ENV: production
+      ATTENDLY_DATA_DIR: /var/lib/attendly
+      ATTENDLY_MODEL_DIR: /opt/attendly-models
+      ATTENDLY_PRELOAD_MODEL: ${ATTENDLY_PRELOAD_MODEL:-1}
+      ATTENDLY_IMAGE_RETENTION_HOURS: ${ATTENDLY_IMAGE_RETENTION_HOURS:-24}
+      ATTENDLY_ORIGINS: ""
+      ADMIN_USERNAME: ${ADMIN_USERNAME:-admin}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+    networks:
+      - backend
+    volumes:
+      - attendly_data:/var/lib/attendly
+      - type: bind
+        source: ${ATTENDLY_MODEL_STORE:?Set ATTENDLY_MODEL_STORE to the local model directory}
+        target: /opt/attendly-models
+        read_only: true
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/api/healthz', timeout=2).close()"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 60s
+
+networks:
+  ingress:
+  backend:
+    internal: true
+
+volumes:
+  attendly_data:
+  tls_data:
+  caddy_config:

@@ -1,15 +1,40 @@
 const API_BASE = '';
 
 async function request(url, options = {}) {
-  const res = await fetch(`${API_BASE}${url}`, { credentials: 'include', ...options });
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({ detail: res.statusText }));
-    if (res.status === 401 && !url.includes('/auth/login')) window.dispatchEvent(new Event('auth-expired'));
-    const detail = err.detail;
-    const error = new Error(typeof detail === 'string' ? detail : Array.isArray(detail) ? detail.map(item => item.msg).join('. ') : detail?.message || 'The request could not be completed. Please try again.');
-    error.status = res.status; throw error;
-  }
+  const res = await fetch(`${API_BASE}${url}`, { credentials: 'include', signal: AbortSignal.timeout(options.body instanceof FormData ? 120000 : 15000), ...options });
+  if (!res.ok) throw requestError(url, res.status, await res.json().catch(() => null));
   return res.json();
+}
+
+function requestError(url, status, body) {
+  if (status === 401 && !url.includes('/auth/login')) window.dispatchEvent(new Event('auth-expired'));
+  const detail = body?.detail;
+  const error = new Error(typeof detail === 'string' ? detail : Array.isArray(detail) ? detail.map(item => item.msg).join('. ') : detail?.message || 'The request could not be completed. Please try again.');
+  error.status = status;
+  return error;
+}
+
+function uploadPhoto(url, body, onProgress) {
+  if (!onProgress) return request(url, { method: 'POST', body });
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', url);
+    xhr.withCredentials = true;
+    xhr.timeout = 120000;
+    xhr.responseType = 'json';
+    xhr.upload.onprogress = event => {
+      if (event.lengthComputable && event.total > 0) onProgress(Math.min(99, Math.floor(100 * event.loaded / event.total)));
+    };
+    xhr.upload.onload = () => onProgress(100);
+    xhr.onload = () => {
+      if (xhr.status < 200 || xhr.status >= 300) reject(requestError(url, xhr.status, xhr.response));
+      else if (xhr.response === null) reject(new Error('The server did not return an upload receipt. Check the photo status before trying again.'));
+      else resolve(xhr.response);
+    };
+    xhr.onerror = () => reject(new Error('The connection dropped during the upload. Check your connection and the photo status before retrying.'));
+    xhr.ontimeout = () => reject(new Error('The server took too long to respond. Check the photo status before retrying.'));
+    xhr.send(body);
+  });
 }
 
 export const api = {
@@ -54,14 +79,14 @@ export const api = {
     body.append('photo', frame, 'preview.jpg');
     return request(`/api/students/${rollNo}/biometric/guide`, { method: 'POST', body, signal });
   },
-  submitBiometricUpdate: (rollNo, frontFile, leftFile, rightFile) => {
+  submitBiometricUpdate: (rollNo, frontFile, leftFile, rightFile, onProgress) => {
     const fd = new FormData();
     fd.append('front', frontFile);
     fd.append('left', leftFile);
     fd.append('right', rightFile);
-    return request(`/api/students/${rollNo}/biometric/update`, { method: 'POST', body: fd });
+    return uploadPhoto(`/api/students/${rollNo}/biometric/update`, fd, onProgress);
   },
-  getBiometricStatus: (rollNo) => request(`/api/students/${rollNo}/biometric/status`),
+  getBiometricStatus: (rollNo, signal) => request(`/api/students/${rollNo}/biometric/status`, signal ? { signal } : undefined),
 
   // Sessions
   createSession: (periods, assignmentId) => {
@@ -88,13 +113,20 @@ export const api = {
 
   // Biometrics (teacher)
   getPendingBiometrics: () => request('/api/biometrics/pending'),
+  getPendingBiometricCount: async signal => {
+    const result = await request('/api/biometrics/pending?summary=true', { signal });
+    return Array.isArray(result) ? result.length : result.count;
+  },
   approveBiometric: (id) => request(`/api/biometrics/pending/${id}/approve`, { method: 'POST' }),
+  approveAllBiometrics: (studentId, pendingIds) => request(
+    `/api/biometrics/${studentId}/approve-all`, jsonOptions('POST', { pending_ids: pendingIds }),
+  ),
   rejectBiometric: (id, reason) => { const body=new FormData(); if(reason) body.append('reason',reason); return request(`/api/biometrics/pending/${id}/reject`, { method: 'POST', body }); },
-  teacherUploadPhoto: (studentId, photoType, photoFile) => {
+  teacherUploadPhoto: (studentId, photoType, photoFile, onProgress) => {
     const fd = new FormData();
     fd.append('photo_type', photoType);
     fd.append('photo', photoFile);
-    return request(`/api/biometrics/${studentId}/upload`, { method: 'POST', body: fd });
+    return uploadPhoto(`/api/biometrics/${studentId}/upload`, fd, onProgress);
   },
   deletePhoto: (studentId, photoType) =>
     request(`/api/biometrics/${studentId}/photos/${photoType}`, { method: 'DELETE' }),

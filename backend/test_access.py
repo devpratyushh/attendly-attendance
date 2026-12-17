@@ -26,9 +26,87 @@ class SchoolAccessTests(unittest.TestCase):
         cls.log = open(Path(cls.temp.name) / 'server.log', 'w+')
         env = dict(os.environ, ATTENDLY_DATA_DIR=cls.temp.name, ATTENDLY_PRELOAD_MODEL='0',
                    ADMIN_USERNAME='testadmin', ADMIN_PASSWORD='TestAdmin123!', PYTHONDONTWRITEBYTECODE='1')
-        cls.server = subprocess.Popen([str(cls.root / 'venv/bin/python'), '-m', 'uvicorn',
-                                       'main:app', '--host', '127.0.0.1', '--port', str(port)],
-                                      cwd=cls.root, env=env, stdout=cls.log, stderr=cls.log)
+        # Controlled quality flags let the enrollment flow be tested at the cutoff.
+        launch = """
+import cv2
+import face_engine
+import numpy as np
+import sys
+import time
+from pathlib import Path
+from settings import DATA_DIR
+import uvicorn
+
+detect_faces = face_engine.detect_faces
+
+def fixture_faces(path, policy=None):
+    image = path if isinstance(path, np.ndarray) else cv2.imread(path)
+    if image is not None and image.shape[:2] == (91, 93):
+        assert isinstance(path, np.ndarray), 'Classroom recognition must reuse the decoded image'
+        (Path(DATA_DIR) / 'recognition-started').touch()
+        gate = Path(DATA_DIR) / 'release-recognition'
+        deadline = time.monotonic() + 10
+        while not gate.exists() and time.monotonic() < deadline:
+            time.sleep(.02)
+        if not gate.exists():
+            raise RuntimeError('Test did not release recognition')
+        return [], None
+    if image is not None and image.shape[:2] == (85, 87):
+        count = {60: 3, 120: 2, 180: 0}[int(image[0, 0, 0])]
+        return [{
+            'embedding': np.ones(512, dtype=np.float32),
+            'quality': {'accepted': count == 0, 'reasons': [
+                'face_blurred', 'face_too_small', 'low_detection_score'
+            ][:count]}
+        }], None
+    return detect_faces(path, policy)
+
+face_engine.detect_faces = fixture_faces
+uvicorn.run('main:app', host='127.0.0.1', port=int(sys.argv[1]))
+"""
+        cls.server_command = [str(cls.root / 'venv/bin/python'), '-c', launch, str(port)]
+        cls.server_environment = env
+        cls.start_server()
+        cls.admin = cls.login('testadmin', 'TestAdmin123!', 'admin')
+        cls.lead = cls.create_account('lead', 'Class Teacher', 'teacher')
+        cls.regular = cls.create_account('regular', 'Subject Teacher', 'teacher')
+        cls.outsider = cls.create_account('outsider', 'Other Teacher', 'teacher')
+        cls.class_a = cls.req(cls.admin, 'post', '/api/admin/classes', json={'name': 'Class A', 'class_teacher_id': cls.lead['id'], 'subject_name': 'English', 'subject_code': 'ENG'}, expected=201)['id']
+        cls.class_b = cls.req(cls.admin, 'post', '/api/admin/classes', json={'name': 'Class B'}, expected=201)['id']
+        cls.student_a = cls.create_account('student.a', 'Student A', 'student', cls.class_a, 'S001')
+        cls.student_b = cls.create_account('student.b', 'Student B', 'student', cls.class_b, 'S002')
+        cls.lead_client = cls.login('lead', 'SchoolPass123!', 'teacher')
+        cls.teacher = cls.login('regular', 'SchoolPass123!', 'teacher')
+        cls.other = cls.login('outsider', 'SchoolPass123!', 'teacher')
+        cls.student = cls.login('student.a', 'SchoolPass123!', 'student')
+        cls.assignment = cls.req(cls.lead_client, 'post', '/api/admin/assignments', json={
+            'class_id': cls.class_a, 'teacher_id': cls.regular['id'], 'subject_name': 'Mathematics', 'subject_code': 'MAT101'}, expected=201)
+
+    def test_csv_import_permissions_and_atomicity(self):
+        def upload(client, role, classroom, csv_text, status):
+            return self.req(client, 'post', '/api/admin/users/import', expected=status,
+                            data={'role': role, 'class_id': classroom},
+                            files={'file': ('accounts.csv', csv_text, 'text/csv')})
+        teachers = 'name,username,password\n"Teacher, CSV",csv.teacher,SchoolPass123!\n'
+        for client in (self.admin, self.teacher, self.student):
+            upload(client, 'teacher', self.class_a, teachers, 403)
+        upload(self.lead_client, 'teacher', self.class_b, teachers, 403)
+        self.assertEqual(upload(self.lead_client, 'teacher', self.class_a, teachers, 201)['created'], 1)
+        imported = self.login('csv.teacher', 'SchoolPass123!', 'teacher')
+        upload(imported, 'teacher', self.class_a, teachers, 403)
+        students = 'name,username,password,roll_no\nCSV Student,csv.student,SchoolPass123!,CSV001\n'
+        upload(self.lead_client, 'student', self.class_a, students + 'Other,csv.student,SchoolPass123!,CSV002\n', 409)
+        self.assertEqual(upload(self.lead_client, 'student', self.class_a, students, 201)['created'], 1)
+        self.login('csv.student', 'SchoolPass123!', 'student')
+        overview = self.req(self.admin, 'get', '/api/admin/overview')
+        for account in overview['users']:
+            if account['username'] in ('csv.teacher', 'csv.student'):
+                self.req(self.admin, 'delete', '/api/admin/users/' + str(account['id']))
+
+    @classmethod
+    def start_server(cls):
+        cls.server = subprocess.Popen(cls.server_command, cwd=cls.root, env=cls.server_environment,
+                                      stdout=cls.log, stderr=cls.log)
         for _ in range(100):
             if cls.server.poll() is not None:
                 cls.log.seek(0)
@@ -41,20 +119,6 @@ class SchoolAccessTests(unittest.TestCase):
             time.sleep(.1)
         else:
             raise RuntimeError('Test server did not start')
-        cls.admin = cls.login('testadmin', 'TestAdmin123!', 'admin')
-        cls.lead = cls.create_account('lead', 'Class Teacher', 'teacher')
-        cls.regular = cls.create_account('regular', 'Subject Teacher', 'teacher')
-        cls.outsider = cls.create_account('outsider', 'Other Teacher', 'teacher')
-        cls.class_a = cls.req(cls.admin, 'post', '/api/admin/classes', json={'name': 'Class A', 'class_teacher_id': cls.lead['id']}, expected=201)['id']
-        cls.class_b = cls.req(cls.admin, 'post', '/api/admin/classes', json={'name': 'Class B'}, expected=201)['id']
-        cls.student_a = cls.create_account('student.a', 'Student A', 'student', cls.class_a, 'S001')
-        cls.student_b = cls.create_account('student.b', 'Student B', 'student', cls.class_b, 'S002')
-        cls.lead_client = cls.login('lead', 'SchoolPass123!', 'teacher')
-        cls.teacher = cls.login('regular', 'SchoolPass123!', 'teacher')
-        cls.other = cls.login('outsider', 'SchoolPass123!', 'teacher')
-        cls.student = cls.login('student.a', 'SchoolPass123!', 'student')
-        cls.assignment = cls.req(cls.lead_client, 'post', '/api/admin/assignments', json={
-            'class_id': cls.class_a, 'teacher_id': cls.regular['id'], 'subject_name': 'Mathematics', 'subject_code': 'MAT101'}, expected=201)
 
     @classmethod
     def tearDownClass(cls):
@@ -116,6 +180,40 @@ class SchoolAccessTests(unittest.TestCase):
         signed_in = self.login('managed', 'Password123!', 'student')
         self.req(self.lead_client, 'delete', f"/api/admin/users/{created['id']}")
         self.req(signed_in, 'get', '/api/auth/me', expected=401)
+
+    def test_02b_creation_assigns_the_in_charge_subject(self):
+        class_id = self.req(self.admin, 'post', '/api/admin/classes', expected=201,
+                            json={'name': 'Class C'})['id']
+        account = {
+            'username': 'new.lead', 'name': 'New Lead', 'role': 'teacher',
+            'password': 'SchoolPass123!', 'in_charge_class_id': class_id,
+        }
+        self.req(self.admin, 'post', '/api/admin/users', json=account, expected=400)
+        account.update(subject_name='Chemistry', subject_code='chem')
+        self.req(self.lead_client, 'post', '/api/admin/users', json=account, expected=403)
+        self.req(self.admin, 'post', '/api/admin/users', expected=409,
+                 json={**account, 'in_charge_class_id': self.class_a})
+        lead = self.req(self.admin, 'post', '/api/admin/users', json=account, expected=201)
+        self.assertEqual(lead['role'], 'teacher')
+        self.assertEqual(lead['managed_class_ids'], [class_id])
+        client = self.login('new.lead', 'SchoolPass123!', 'teacher')
+        assignment = {
+            'class_id': self.class_a, 'teacher_id': lead['id'],
+            'subject_name': 'Physics', 'subject_code': 'PHY',
+        }
+        self.req(client, 'post', '/api/admin/assignments', json=assignment, expected=403)
+        assigned = self.req(self.admin, 'post', '/api/admin/assignments', json=assignment, expected=201)
+        try:
+            overview = self.req(client, 'get', '/api/admin/overview')
+            self.assertEqual([c['id'] for c in overview['classes']], [class_id])
+            own, = overview['assignments']
+            self.assertEqual((own['class_id'], own['teacher_id'], own['subject_code']), (class_id, lead['id'], 'CHEM'))
+            self.assertEqual({a['id'] for a in self.req(client, 'get', '/api/assignments')}, {own['id'], assigned['id']})
+            self.req(self.admin, 'put', f'/api/admin/classes/{class_id}', json={'name': 'Class C'})
+            self.req(client, 'get', '/api/admin/overview', expected=403)
+            self.assertEqual({a['id'] for a in self.req(client, 'get', '/api/assignments')}, {own['id'], assigned['id']})
+        finally:
+            self.req(self.admin, 'delete', f"/api/admin/assignments/{assigned['id']}")
 
     def test_03_regular_teacher_is_not_administrator(self):
         for path in ['/api/admin/overview', '/api/biometrics/pending', '/api/biometrics/logs']:
@@ -283,8 +381,14 @@ class SchoolAccessTests(unittest.TestCase):
         self.req(self.admin, 'get', '/static/photos/S002/front.jpg')
         self.req(self.lead_client, 'get', '/static/pending/S002/front.jpg', expected=403)
         self.assertEqual(self.req(self.lead_client, 'get', '/api/biometrics/pending'), [])
+        summary_path = '/api/biometrics/pending?summary=true'
+        self.assertEqual(self.req(self.lead_client, 'get', summary_path), {'count': 0})
+        self.assertEqual(self.req(self.admin, 'get', summary_path), {'count': 1})
+        self.req(self.teacher, 'get', summary_path, expected=403)
+        self.req(self.student, 'get', summary_path, expected=403)
         self.req(self.lead_client, 'post', f'/api/biometrics/pending/{pending_id}/reject', expected=403)
         self.req(self.admin, 'post', f'/api/biometrics/pending/{pending_id}/reject')
+        self.assertEqual(self.req(self.admin, 'get', summary_path), {'count': 0})
         self.req(self.admin, 'post', f'/api/biometrics/pending/{pending_id}/reject', expected=409)
         self.req(self.admin, 'delete', f"/api/admin/users/{self.regular['id']}", expected=409)
 
@@ -346,6 +450,72 @@ class SchoolAccessTests(unittest.TestCase):
         self.req(self.admin, 'post', '/api/config/calibration', expected=400,
                  files={'report': ('invalid.json', b'{}', 'application/json')})
 
+    def test_11_background_photo_is_durable_and_yields_the_api(self):
+        import cv2
+        import numpy as np
+
+        session = self.req(self.teacher, 'post', '/api/sessions/create',
+                           data={'assignment_id': self.assignment['id'], 'periods': 1})
+        path = '/api/sessions/' + session['session_id']
+        _, image = cv2.imencode('.jpg', np.zeros((91, 93, 3), np.uint8))
+        files = {'photo': ('class.jpg', image.tobytes(), 'image/jpeg')}
+        data = {'client_photo_id': 'queued-view', 'background': 'true'}
+        gate = Path(self.temp.name) / 'release-recognition'
+
+        try:
+            job = self.req(self.teacher, 'post', path + '/upload', expected=202, files=files, data=data)
+            status_path = path + '/photo-jobs/' + str(job['job_id'])
+            self.assertEqual(self.req(self.teacher, 'get', status_path)['status'], 'queued')
+            self.req(self.student, 'get', status_path, expected=404)
+            self.req(self.teacher, 'post', path + '/confirm', expected=409, data={'records': '[]'})
+            retry = self.req(self.teacher, 'post', path + '/upload', expected=202, files=files, data=data)
+            self.assertEqual(retry, job)
+            self.assertEqual(self.req(self.teacher, 'get', path)['processed_photos'], [])
+            with sqlite3.connect(Path(self.temp.name) / 'attendance.db') as db:
+                stored = db.execute('select status, content from photo_recognition_jobs where id=?',
+                                    (job['job_id'],)).fetchone()
+                self.assertEqual(stored, ('queued', image.tobytes()))
+            deadline = time.monotonic() + 3
+            started = Path(self.temp.name) / 'recognition-started'
+            while not started.exists() and time.monotonic() < deadline:
+                time.sleep(.02)
+            self.assertTrue(started.exists(), 'The worker never entered recognition')
+            cls = type(self)
+            cls.server.kill()
+            cls.server.wait(timeout=10)
+            gate.touch()
+            cls.start_server()
+        finally:
+            gate.touch()
+
+        deadline = time.monotonic() + 5
+        result = self.req(self.teacher, 'get', status_path)
+        while result.get('status') == 'queued' and time.monotonic() < deadline:
+            time.sleep(.05)
+            result = self.req(self.teacher, 'get', status_path)
+        self.assertIn('class_photo_id', result)
+        retry = self.req(self.teacher, 'post', path + '/upload', files=files, data=data)
+        self.assertEqual(retry, result)
+        self.assertEqual(len(self.req(self.teacher, 'get', path)['processed_photos']), 1)
+        with sqlite3.connect(Path(self.temp.name) / 'attendance.db') as db:
+            self.assertEqual(db.execute('select status, content from photo_recognition_jobs where id=?',
+                                        (job['job_id'],)).fetchone(), ('completed', None))
+
+    def test_11b_fast_photo_returns_receipt_in_upload_response(self):
+        import cv2
+        import numpy as np
+
+        (Path(self.temp.name) / 'release-recognition').touch()
+        session = self.req(self.teacher, 'post', '/api/sessions/create',
+                           data={'assignment_id': self.assignment['id'], 'periods': 1})
+        path = '/api/sessions/' + session['session_id']
+        _, image = cv2.imencode('.jpg', np.ones((91, 93, 3), np.uint8))
+        result = self.req(self.teacher, 'post', path + '/upload',
+                          files={'photo': ('class.jpg', image.tobytes(), 'image/jpeg')},
+                          data={'client_photo_id': 'fast-view', 'background': 'true'})
+        self.assertIn('class_photo_id', result)
+        self.assertNotIn('job_id', result)
+
     def test_12_student_biometrics_are_pending_until_explicit_review(self):
         import cv2, numpy as np
         _, image = cv2.imencode('.jpg', np.zeros((100,100,3),np.uint8))
@@ -377,6 +547,43 @@ class SchoolAccessTests(unittest.TestCase):
         self.req(self.student,'post','/api/students/S001/biometric/update',expected=400,files=broken)
         with sqlite3.connect(Path(self.temp.name)/'attendance.db') as db:
             self.assertEqual(db.execute('select count(*) from pending_biometrics').fetchone()[0],before)
+
+    def test_12b_quality_cutoff_and_bulk_approval(self):
+        import cv2
+        import numpy as np
+
+        student = self.login('student.b', 'SchoolPass123!', 'student')
+        self.req(student, 'post', '/api/students/S002/consent')
+        files = {}
+        for angle, brightness in [('front', 60), ('left', 120), ('right', 180)]:
+            _, image = cv2.imencode('.jpg', np.full((85, 87, 3), brightness, np.uint8))
+            files[angle] = (f'{angle}.jpg', image.tobytes(), 'image/jpeg')
+        path = '/api/students/S002/biometric/update'
+        for _ in range(2):
+            result = self.req(student, 'post', path, files=files)
+            self.assertEqual(result['accepted'], ['left', 'right'])
+            self.assertEqual(len(result['errors'][0]['notes']), 3)
+        status = self.req(student, 'get', '/api/students/S002/biometric/status')
+        rejected = next(photo for photo in status if photo['photo_type'] == 'front')
+        self.assertEqual(rejected['status'], 'rejected')
+        self.assertIsNone(rejected['url'])
+        self.assertEqual(rejected['validation']['notes'], result['errors'][0]['notes'])
+
+        pending = [photo for photo in self.req(self.admin, 'get', '/api/biometrics/pending')
+                   if photo['student_id'] == self.student_b['student_id']]
+        self.assertEqual({photo['photo_type'] for photo in pending}, {'left', 'right'})
+        self.assertEqual(len(pending), 2)
+        left = next(photo for photo in pending if photo['photo_type'] == 'left')
+        self.assertEqual(left['validation']['notes'], result['warnings'][0]['notes'])
+        path = f"/api/biometrics/{self.student_b['student_id']}/approve-all"
+        payload = {'pending_ids': [photo['id'] for photo in pending]}
+        self.req(student, 'post', path, json=payload, expected=403)
+        self.req(self.lead_client, 'post', path, json=payload, expected=403)
+        approved = self.req(self.admin, 'post', path, json=payload)
+        self.assertCountEqual(approved['approved_ids'], payload['pending_ids'])
+        self.assertEqual(approved['errors'], [])
+        self.assertEqual(self.req(self.admin, 'post', path, json=payload), approved)
+        self.req(self.admin, 'post', f"/api/biometrics/pending/{rejected['id']}/approve", expected=409)
 
     def test_13_profile_uses_only_consented_enrollment_and_scoped_media(self):
         photo_dir = Path(self.temp.name) / 'photos' / 'S001'

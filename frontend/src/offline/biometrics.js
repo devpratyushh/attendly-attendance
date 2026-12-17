@@ -4,3 +4,7 @@ export function latestBiometricUpdates(updates) {
   for(const item of ordered) if(!latest.has(item.photo_type))latest.set(item.photo_type,item);
   return [...latest.values()];
 }
+
+export function biometricStatusChanged() {
+  window.dispatchEvent(new Event('biometric-status-change'));
+}

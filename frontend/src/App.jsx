@@ -14,8 +14,10 @@ export default function App() {
   useEffect(() => {
     locallySignedOut().catch(() => false).then(async signedOut => {
       if (signedOut) { api.logout().catch(() => {}); return; }
+      const cached=await offlineIdentity().catch(()=>null);
+      if(cached){setUser(cached);setLoading(false);}
       try { const value = await api.me(); setUser(value); persistIdentity(value).catch(() => {}); }
-      catch (e) { if (!e.status) { const cached = await offlineIdentity().catch(() => null); if (cached) { setUser(cached); } } }
+      catch (e) { if(e.status){setUser(null);await forgetIdentity().catch(()=>{});} }
     }).finally(() => setLoading(false));
     const expired = () => { setUser(null); forgetIdentity().catch(() => {}); };
     window.addEventListener('auth-expired', expired);

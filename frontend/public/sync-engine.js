@@ -46,8 +46,19 @@ export function createSyncEngine({ store = defaultStore, transport = http, onlin
         await patch({ state: 'uploading', error: null });
         const blob = await store.readFrame(owner, frame.id);
         const body = new FormData(); body.append('photo', blob, `view-${frame.slot + 1}.jpg`); body.append('client_photo_id', frame.id.replace(':', '_'));
-        const result = await transport(`/api/sessions/${job.serverSession.session_id}/upload`, { method: 'POST', body });
-        if (!result?.class_photo_id) throw new Error('The server did not acknowledge this photo. It will be retried safely.');
+        body.append('background', 'true');
+        const sessionPath = `/api/sessions/${job.serverSession.session_id}`;
+        let result = await transport(`${sessionPath}/upload`, { method: 'POST', body });
+        if (result?.job_id) {
+          await patch({ state: 'processing' });
+          const deadline = Date.now() + 120000;
+          const statusPath = `${sessionPath}/photo-jobs/${result.job_id}`;
+          while (result.status === 'queued' && Date.now() < deadline) {
+            await new Promise(resolve => setTimeout(resolve, 1500));
+            result = await transport(statusPath);
+          }
+        }
+        if (!result?.class_photo_id) throw new Error('The server has not confirmed processing for this photo yet. Your capture is retained for retry.');
         await patch({ uploaded: { ...job.uploaded, [frame.slot]: result.class_photo_id }, state: 'processing' });
       }
       const analysis = await transport(`/api/sessions/${job.serverSession.session_id}/analysis`);

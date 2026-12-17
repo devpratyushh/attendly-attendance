@@ -1,0 +1,24 @@
+name: attendly-tunnel
+
+services:
+  web:
+    environment:
+      ATTENDLY_DOMAIN: http://${ATTENDLY_DOMAIN:?Set the public Attendly hostname}
+    ports: !reset []
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null --header \"Host: $${ATTENDLY_DOMAIN#http://}\" http://127.0.0.1/api/healthz"]
+      interval: 5s
+      timeout: 3s
+      retries: 6
+
+  tunnel:
+    image: cloudflare/cloudflared@sha256:55c7e3e8d89d5e8d20b75a82f3602cbf98e06db406e73e282073cfdc5a9a3af6
+    command: ["tunnel", "--no-autoupdate", "run"]
+    environment:
+      TUNNEL_TOKEN: ${TUNNEL_TOKEN:?Set the Cloudflare Tunnel token}
+    networks:
+      - ingress
+    restart: unless-stopped
+    depends_on:
+      web:
+        condition: service_healthy

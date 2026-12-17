@@ -42,11 +42,12 @@ document.querySelector('#run').onclick = async () => {
     await store.update(job.id,{leaseUntil:Date.now()-1}); assert(await store.acquire(job.id,'second'),'Expired lease did not recover');
     await store.release(job.id,'first'); assert((await store.get('jobs',job.id)).leaseToken==='second','Stale worker released another worker lease'); await store.release(job.id,'second');
     pass('Concurrent worker exclusion and interrupted lease recovery');
-    const sessions=new Map(), photos=new Map(); let uploadAttempts=0, commitCalls=0, loseUpload=true, loseCommit=true, authorized=true, final=false;
+    const sessions=new Map(), photos=new Map(); let uploadAttempts=0, statusChecks=0, commitCalls=0, loseUpload=true, loseCommit=true, authorized=true, final=false;
     const transport=async(path, options={})=>{
       if(path==='/api/auth/me'){if(!authorized){const e=new Error('Expired test login');e.status=401;throw e;}return{id:owner,role:'teacher'};}
       if(path==='/api/sessions/create'){const id=options.body.get('client_request_id');if(!sessions.has(id))sessions.set(id,{session_id:'test-session',status:'active'});return sessions.get(id);}
-      if(path.endsWith('/upload')){uploadAttempts++;const id=options.body.get('client_photo_id');if(!photos.has(id))photos.set(id,photos.size+1);if(loseUpload){loseUpload=false;throw new TypeError('Response lost after server stored image');}return{class_photo_id:photos.get(id)};}
+      if(path.endsWith('/upload')){uploadAttempts++;const id=options.body.get('client_photo_id');if(!photos.has(id))photos.set(id,photos.size+1);if(loseUpload){loseUpload=false;throw new TypeError('Response lost after server stored image');}assert(options.body.get('background')==='true','Upload did not request background processing');return{job_id:photos.get(id),status:'queued'};}
+      if(path.endsWith('/photo-jobs/1')){statusChecks++;return statusChecks===1?{job_id:1,status:'queued'}:{class_photo_id:1};}
       if(path.endsWith('/analysis'))return{results:[],unresolved_count:0};
       if(path.endsWith('/confirm')){commitCalls++;final=true;if(loseCommit){loseCommit=false;throw new TypeError('Response lost after commit');}return{status:'confirmed'};}
       return{session_id:'test-session',status:final?'confirmed':'active',processed_photos:[{id:1,client_photo_id:job.id+'_0'}]};
@@ -55,7 +56,7 @@ document.querySelector('#run').onclick = async () => {
     await engine.runJob(owner,job.id,{force:true}); assert((await store.get('jobs',job.id)).state==='saved_offline','Offline status not persisted');
     online=true;await engine.runJob(owner,job.id,{force:true}); assert((await store.get('jobs',job.id)).state==='failed','Interrupted upload not recorded');
     await store.close();store=createStore(name);const resumed=createSyncEngine({store,transport,online:()=>online});await resumed.runJob(owner,job.id,{force:true});
-    assert((await store.get('jobs',job.id)).state==='needs_review','Retry did not reach review');assert(sessions.size===1 && photos.size===1 && uploadAttempts===2,'Retry created duplicates');assert(await store.get('frames',`${job.id}:0`),'Images removed before final commit');
+    assert((await store.get('jobs',job.id)).state==='needs_review','Retry did not reach review');assert(sessions.size===1 && photos.size===1 && uploadAttempts===2,'Retry created duplicates');assert(statusChecks===2,'Review opened before recognition completed');assert(await store.get('frames',`${job.id}:0`),'Images removed before final commit');
     pass('Offline and lost upload response recover after restart without duplicate sessions/photos');
     authorized=false;await resumed.runJob(owner,job.id,{force:true});assert((await store.get('jobs',job.id)).state==='auth_required','Expired auth not paused');assert(await store.get('frames',`${job.id}:0`),'Expired auth lost image');authorized=true;
     await reject(()=>store.cleanupCommitted(job.id,{session_id:'test-session',status:'active'}),'Uncommitted image was deleted');

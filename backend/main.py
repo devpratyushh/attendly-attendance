@@ -9,6 +9,7 @@ import uuid
 import logging
 import hashlib
 import json
+import re
 import time
 import asyncio
 import cv2
@@ -19,10 +20,11 @@ from typing import List, Optional, Literal
 import numpy as np
 from fastapi import FastAPI, Depends, UploadFile, File, Form, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from starlette.concurrency import run_in_threadpool
 from sqlalchemy.orm import Session as DBSession
 from sqlalchemy import func
+from pydantic import BaseModel, Field
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -33,12 +35,12 @@ from settings import (
     HOST, PORT
 )
 from models import (
-    init_db, get_db,
+    init_db, get_db, SessionLocal, PhotoRecognitionJob,
     Student, EnrolledPhoto, FaceEmbedding, Session as SessionModel,
     ClassPhoto, AttendanceRecord, PendingBiometric, BiometricLog, SubjectAssignment, Classroom, User
 )
 from face_engine import (
-    detect_faces, extract_single_face_embedding,
+    detect_faces, extract_single_face_embedding, inspect_enrollment_photo,
     match_face_to_students, annotate_class_photo, save_face_crop,
     cosine_similarity, get_face_app, locate_preview_face
 )
@@ -54,6 +56,8 @@ logger = logging.getLogger(__name__)
 
 # Maximum upload limit: 20MB
 MAX_FILE_SIZE = 20 * 1024 * 1024
+FOREGROUND_PHOTO_LIMIT = 2
+FOREGROUND_PHOTO_WAIT_SECONDS = 1.5
 
 
 def validate_image_file(file: UploadFile):
@@ -93,8 +97,10 @@ async def lifespan(app: FastAPI):
         # Pre-load InsightFace model to prevent long hangs on first photo upload
         if os.getenv("ATTENDLY_PRELOAD_MODEL", "1") == "1":
             get_face_app()
-        logger.info("InsightFace model pre-loaded successfully at startup.")
+            logger.info("InsightFace model pre-loaded successfully at startup.")
     except Exception as e:
+        if settings.PRODUCTION:
+            raise
         logger.warning("Could not pre-load InsightFace model at startup: %s", e)
     logger.info("App started. Subject: %s (%s)", settings.SUBJECT_NAME, settings.SUBJECT_CODE)
     async def retention_loop():
@@ -106,29 +112,33 @@ async def lifespan(app: FastAPI):
                 logger.exception("Image retention cleanup failed; will retry")
             await asyncio.sleep(3600)
     retention_task = asyncio.create_task(retention_loop())
+    app.state.recognition_wake = asyncio.Event()
+    recognition_task = asyncio.create_task(recognition_loop(app.state.recognition_wake))
     try:
         yield
     finally:
+        recognition_task.cancel()
         retention_task.cancel()
         try:
-            await retention_task
+            await asyncio.gather(retention_task, recognition_task, return_exceptions=True)
         except asyncio.CancelledError:
             pass
     logger.info("App shutting down.")
 
 
 app = FastAPI(title="FaceRecog Attendance", version="2.0.0", lifespan=lifespan,
-              dependencies=[Depends(authorize)])
+              dependencies=[Depends(authorize)], openapi_url=None if settings.PRODUCTION else "/openapi.json")
 app.include_router(auth_router)
 app.include_router(admin_router)
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["http://localhost:3000", "http://127.0.0.1:3000"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+if not settings.PRODUCTION:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["http://localhost:3000", "http://127.0.0.1:3000"],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
 
 # Ensure directories exist
 for d in [DATA_DIR, PHOTOS_DIR, SESSIONS_DIR, PENDING_DIR]:
@@ -174,6 +184,11 @@ async def private_responses(request, call_next):
     response.headers["Cache-Control"] = "no-store"
     response.headers["X-Content-Type-Options"] = "nosniff"
     return response
+
+
+@app.get("/api/healthz", include_in_schema=False)
+def health():
+    return {"status": "ok"}
 
 
 @app.get("/api/assignments")
@@ -321,7 +336,7 @@ async def get_student(roll_no: str, db: DBSession = Depends(get_db)):
         {
             "id": p.id,
             "type": p.photo_type,
-            "url": f"/static/pending/{p.file_path}",
+            "url": f"/static/pending/{p.file_path}" if p.file_path else None,
             "status": p.status,
             "submitted_at": p.submitted_at.isoformat() if p.submitted_at else None,
         }
@@ -487,6 +502,34 @@ async def biometric_face_guide(roll_no: str, photo: UploadFile = File(...), db: 
         raise HTTPException(503, "Face guide temporarily unavailable")
 
 
+ENROLLMENT_REJECTION_THRESHOLD = 3
+ENROLLMENT_QUALITY_NOTES = {
+    "invalid_face_box": "Face position could not be measured.",
+    "face_too_small": "Move closer to the camera.",
+    "face_cut_off": "Keep your whole face inside the frame.",
+    "empty_face_crop": "Center your face in the frame.",
+    "face_blurred": "Hold still and take a sharper photo.",
+    "face_underexposed": "Use brighter, even lighting.",
+    "face_overexposed": "Reduce glare or direct light.",
+    "low_detection_score": "Face detection was uncertain. Take another photo.",
+    "landmarks_unreliable_or_obstructed": "Keep your eyes, nose, and mouth clearly visible.",
+    "extreme_face_angle": "Use a smaller head turn and keep both eyes visible.",
+    "face_pose_unavailable": "Use a clear view of your face so its angle can be checked.",
+}
+
+
+def enrollment_review_validation(path):
+    _, error, reasons = inspect_enrollment_photo(path)
+    notes = [ENROLLMENT_QUALITY_NOTES[reason] for reason in reasons]
+    if error:
+        notes.append(error)
+    if len(reasons) >= ENROLLMENT_REJECTION_THRESHOLD:
+        return {"status": "auto_rejected", "message": "This photo had three or more quality issues. Please retake it.", "notes": notes}
+    if notes:
+        return {"status": "needs_retake", "message": " ".join(notes), "notes": notes}
+    return {"status": "ready", "message": "One clear face detected", "notes": []}
+
+
 @app.post("/api/students/{roll_no}/biometric/update")
 async def submit_biometric_update(
     roll_no: str,
@@ -509,6 +552,7 @@ async def submit_biometric_update(
     os.makedirs(pending_student_dir, exist_ok=True)
 
     warnings = []
+    errors = []
     pending_records = []
 
     for photo_type, upload_file in [("front", front), ("left", left), ("right", right)]:
@@ -529,35 +573,55 @@ async def submit_biometric_update(
             shutil.rmtree(pending_student_dir, ignore_errors=True)
             db.rollback()
             raise HTTPException(500, "Could not save your photo. Please retry.")
-        # Quality checks are advice, not a teacher's rejection decision. Keep
-        # readable submissions private and pending; validate again on approval.
         try:
-            embedding, error = extract_single_face_embedding(file_path)
-            validation = {"status": "needs_retake" if error or embedding is None else "ready",
-                          "message": error or ("Could not compute a face embedding" if embedding is None else "One clear face detected")}
+            validation = enrollment_review_validation(file_path)
         except Exception:
             logger.exception("Enrollment precheck unavailable")
             validation = {"status": "unchecked", "message": "Automatic checks are temporarily unavailable. Your teacher can review this photo."}
-        if validation['status'] != 'ready':
-            warnings.append({"photo_type": photo_type, "message": validation['message']})
 
-        # Create pending record
-        rel_path = os.path.relpath(file_path, PENDING_DIR)
-        pending = PendingBiometric(
+        rejected = validation["status"] == "auto_rejected"
+        if rejected:
+            os.remove(file_path)
+            errors.append({"photo_type": photo_type, **validation})
+        else:
+            pending_records.append(photo_type)
+            if validation["status"] != "ready":
+                warnings.append({"photo_type": photo_type, **validation})
+
+        reviewed_at = datetime.now(timezone.utc)
+        db.query(PendingBiometric).filter(
+            PendingBiometric.student_id == student.id,
+            PendingBiometric.photo_type == photo_type,
+            PendingBiometric.status == "pending",
+        ).update({
+            PendingBiometric.status: "rejected",
+            PendingBiometric.reviewed_at: reviewed_at,
+            PendingBiometric.reviewed_by: "system",
+            PendingBiometric.review_note: "Replaced by a newer submission.",
+        })
+        db.add(PendingBiometric(
             student_id=student.id,
             photo_type=photo_type,
-            file_path=rel_path,
-            status="pending", validation_json=json.dumps(validation)
-        )
-        db.add(pending)
-        pending_records.append(photo_type)
+            file_path="" if rejected else os.path.relpath(file_path, PENDING_DIR),
+            status="rejected" if rejected else "pending",
+            validation_json=json.dumps(validation),
+            reviewed_at=reviewed_at if rejected else None,
+            reviewed_by="system" if rejected else None,
+            review_note=validation["message"] if rejected else None,
+        ))
 
-    db.commit()
+    if not pending_records:
+        os.rmdir(pending_student_dir)
+    try:
+        db.commit()
+    except Exception:
+        shutil.rmtree(pending_student_dir, ignore_errors=True)
+        raise
 
     return {
-        "message": "Biometric update submitted for review",
+        "message": "Biometric photos checked",
         "accepted": pending_records,
-        "errors": [], "warnings": warnings,
+        "errors": errors, "warnings": warnings,
     }
 
 
@@ -575,7 +639,7 @@ async def get_biometric_status(roll_no: str, db: DBSession = Depends(get_db)):
     return [{
         "id": p.id,
         "photo_type": p.photo_type,
-        "url": f"/static/pending/{p.file_path}",
+        "url": f"/static/pending/{p.file_path}" if p.file_path else None,
         "status": p.status,
         "submitted_at": p.submitted_at.isoformat() if p.submitted_at else None,
         "reviewed_at": p.reviewed_at.isoformat() if p.reviewed_at else None,
@@ -664,55 +728,32 @@ async def get_session_analysis(session_id: str, db: DBSession = Depends(get_db))
     return review_analysis(db, get_session_or_404(session_id, db))
 
 
-@app.post("/api/sessions/{session_id}/upload")
-async def upload_class_photo(session_id: str, photo: UploadFile = File(...), client_photo_id: Optional[str] = Form(None), db: DBSession = Depends(get_db)):
-    """Save quality, global assignment, and evidence on the server, never the browser."""
+def process_class_photo(job, session, file_tag, db):
     started = time.perf_counter()
-    validate_image_file(photo)
-    session = get_session_or_404(session_id, db)
-    content = await photo.read()
-    digest = hashlib.sha256(content).hexdigest()
-    previous = None
-    if client_photo_id:
-        import re
-        if not re.fullmatch(r"[a-zA-Z0-9_-]{1,100}", client_photo_id):
-            raise HTTPException(400, "Invalid photo request ID")
-        previous = db.query(ClassPhoto).filter(ClassPhoto.session_id == session.id, ClassPhoto.client_photo_id == client_photo_id).first()
-        if previous and previous.content_hash != digest:
-            raise HTTPException(409, "This photo request ID belongs to different image content")
-    duplicate = db.query(ClassPhoto).filter(ClassPhoto.session_id == session.id, ClassPhoto.content_hash == digest).first()
-    previous = previous or (duplicate if client_photo_id else None)
-    if previous:
-        return {"class_photo_id": previous.id, "class_photo_url": f"/static/sessions/{previous.file_path}",
-                "annotated_photo_url": f"/static/sessions/{previous.annotated_path}", "already_uploaded": True,
-                "session_analysis": review_analysis(db, session)}
-    if duplicate:
-        raise HTTPException(409, "This photo is already in the session. Take a new view for independent evidence.")
-    image = cv2.imdecode(np.frombuffer(content, dtype=np.uint8), cv2.IMREAD_COLOR)
+    image = cv2.imdecode(np.frombuffer(job.content, dtype=np.uint8), cv2.IMREAD_COLOR)
     if image is None:
         raise HTTPException(400, "This file cannot be decoded as an image")
     if image.shape[0] * image.shape[1] > 40_000_000:
         raise HTTPException(400, "Use a photo smaller than 40 megapixels")
+    session_id = session.session_id
     policy = session_policy(session)
     if not session.recognition_policy_json:
         session.recognition_policy_json = json.dumps(policy)
     session_dir = os.path.join(SESSIONS_DIR, session_id)
     os.makedirs(session_dir, exist_ok=True)
-    filename = f"class_{uuid.uuid4().hex[:12]}.jpg"
+    filename = f"class_{file_tag}.jpg"
     photo_path = os.path.join(session_dir, filename)
     # Decode and save consistently: submitted extensions/EXIF never control paths.
     if not cv2.imwrite(photo_path, image):
         raise HTTPException(500, "Could not store the classroom image")
     detection_started = time.perf_counter()
     try:
-        faces, error = detect_faces(photo_path, policy=policy)
+        faces, error = detect_faces(image, policy=policy)
     except Exception:
-        os.remove(photo_path)
         logger.exception("Face processing failed")
         raise HTTPException(503, "Face processing is unavailable. Try again or review attendance manually.")
     detection_ms = (time.perf_counter() - detection_started) * 1000
     if faces is None:
-        os.remove(photo_path)
         raise HTTPException(400, error)
     roster = session_roster(db, session)
     roster_ids = {student.id for student in roster if student.consent_given}
@@ -724,10 +765,10 @@ async def upload_class_photo(session_id: str, photo: UploadFile = File(...), cli
     front = {p.student_id: p.file_path for p in db.query(EnrolledPhoto).filter(
         EnrolledPhoto.student_id.in_(roster_ids), EnrolledPhoto.photo_type == "front")}
     results, annotations = [], []
-    for face, match in zip(faces, matches):
-        crop_filename = f"crop_{uuid.uuid4().hex[:12]}.jpg"
+    for index, (face, match) in enumerate(zip(faces, matches)):
+        crop_filename = f"crop_{file_tag}_{index}.jpg"
         crop_path = os.path.join(session_dir, crop_filename)
-        cropped = save_face_crop(photo_path, face["bbox"], crop_path)
+        cropped = save_face_crop(image, face["bbox"], crop_path)
         relative_crop = os.path.join(session_id, crop_filename) if cropped else None
         student = students.get(match["student_id"])
         label = student.name if student else "Retake face" if match["status"] == "quality_rejected" else "Unknown"
@@ -739,24 +780,176 @@ async def upload_class_photo(session_id: str, photo: UploadFile = File(...), cli
         results.append(row)
         annotations.append(dict(row, label=label))
     annotated = f"annotated_{filename}"
-    annotate_class_photo(photo_path, annotations, os.path.join(session_dir, annotated))
+    if not annotate_class_photo(image, annotations, os.path.join(session_dir, annotated)):
+        raise HTTPException(503, "Could not store the annotated classroom image")
     timings = {"detection_ms": round(detection_ms, 2), "matching_ms": round(matching_ms, 2),
                "total_ms": round((time.perf_counter() - started) * 1000, 2)}
-    analysis = {"results": results, "fingerprint": image_fingerprint(image), "timings": timings,
+    message = error or ("Some faces need a clearer photo"
+                        if any(not face["quality"]["accepted"] for face in faces) else "Photo processed")
+    analysis = {"results": results, "message": message, "fingerprint": image_fingerprint(image), "timings": timings,
                 "image_width": image.shape[1], "image_height": image.shape[0],
                 "policy_digest": policy_digest(policy), "algorithm_version": policy["algorithm_version"]}
     class_photo = ClassPhoto(session_id=session.id, file_path=os.path.join(session_id, filename),
-                             annotated_path=os.path.join(session_id, annotated), content_hash=digest,
-                             analysis_json=json.dumps(analysis, allow_nan=False), client_photo_id=client_photo_id)
+                             annotated_path=os.path.join(session_id, annotated), content_hash=job.content_hash,
+                             analysis_json=json.dumps(analysis, allow_nan=False), client_photo_id=job.client_photo_id)
     db.add(class_photo)
+    db.flush()
+    return class_photo.id
+
+
+def process_next_photo():
+    """Run one job at a time in the pilot's single API process."""
+    from pathlib import Path
+
+    with SessionLocal() as db:
+        job = db.query(PhotoRecognitionJob).filter_by(status="queued").order_by(PhotoRecognitionJob.id).first()
+        if job is None:
+            return False
+        job_id = job.id
+        session = db.get(SessionModel, job.session_id)
+        file_tag = f"job_{job_id}_{job.content_hash[:12]}"
+        folder = Path(SESSIONS_DIR) / session.session_id
+
+        def remove_partial_files():
+            for pattern in (f"class_{file_tag}.jpg", f"annotated_class_{file_tag}.jpg", f"crop_{file_tag}_*.jpg"):
+                for path in folder.glob(pattern):
+                    path.unlink(missing_ok=True)
+
+        try:
+            # A prior process may have exited after writing media but before committing.
+            remove_partial_files()
+            job.photo_id = process_class_photo(job, session, file_tag, db)
+            job.content = None
+            job.status = "completed"
+            db.commit()
+        except Exception as error:
+            db.rollback()
+            remove_partial_files()
+            job = db.get(PhotoRecognitionJob, job_id)
+            if not isinstance(error, HTTPException):
+                logger.exception("Classroom photo job %s failed", job_id)
+                error = HTTPException(503, "Photo processing failed. Retry when the server is available.")
+            job.content = None
+            job.status = "failed"
+            job.error_status = error.status_code
+            job.error_detail = error.detail
+            db.commit()
+    return True
+
+
+async def recognition_loop(wake):
+    while True:
+        wake.clear()
+        try:
+            if await asyncio.to_thread(process_next_photo):
+                continue
+        except Exception:
+            logger.exception("Classroom recognition queue failed")
+        try:
+            await asyncio.wait_for(wake.wait(), timeout=2)
+        except asyncio.TimeoutError:
+            pass
+
+
+def photo_receipt(photo, session, db, *, already_uploaded=False, full=False):
+    result = {"class_photo_id": photo.id}
+    if not full:
+        return result
+    result.update(class_photo_url=f"/static/sessions/{photo.file_path}",
+                  annotated_photo_url=f"/static/sessions/{photo.annotated_path}",
+                  session_analysis=review_analysis(db, session))
+    if already_uploaded:
+        return dict(result, already_uploaded=True)
+    analysis = json.loads(photo.analysis_json)
+    results = [{key: value for key, value in row.items() if key != "embedding"}
+               for row in analysis["results"]]
+    return dict(result, faces_detected=len(results), results=results,
+                timings=analysis["timings"], message=analysis["message"])
+
+
+def photo_job_status(job, session, db, *, full=False):
+    if job.status == "failed":
+        raise HTTPException(job.error_status, job.error_detail)
+    if job.status == "completed":
+        return photo_receipt(db.get(ClassPhoto, job.photo_id), session, db, full=full)
+    return None
+
+
+@app.get("/api/sessions/{session_id}/photo-jobs/{job_id}")
+def get_photo_job(session_id: str, job_id: int, db: DBSession = Depends(get_db)):
+    session = get_session_or_404(session_id, db)
+    job = db.query(PhotoRecognitionJob).filter_by(id=job_id, session_id=session.id).first()
+    if not job:
+        raise HTTPException(404, "Photo job not found")
+    return photo_job_status(job, session, db) or {"job_id": job.id, "status": "queued"}
+
+
+@app.post("/api/sessions/{session_id}/upload")
+async def upload_class_photo(session_id: str, photo: UploadFile = File(...), client_photo_id: Optional[str] = Form(None),
+                             background: bool = Form(False), db: DBSession = Depends(get_db)):
+    validate_image_file(photo)
+    content = await photo.read()
+    db.expire_all()
+    session = get_session_or_404(session_id, db)
+    if session.status == "confirmed":
+        raise HTTPException(409, "This session is already confirmed")
+    digest = hashlib.sha256(content).hexdigest()
+    if client_photo_id and not re.fullmatch(r"[a-zA-Z0-9_-]{1,100}", client_photo_id):
+        raise HTTPException(400, "Invalid photo request ID")
+    photos = db.query(ClassPhoto).filter_by(session_id=session.id)
+    jobs = db.query(PhotoRecognitionJob).filter_by(session_id=session.id)
+    previous = photos.filter_by(client_photo_id=client_photo_id).first() if client_photo_id else None
+    job = jobs.filter_by(client_photo_id=client_photo_id).first() if client_photo_id else None
+    if any(item and item.content_hash != digest for item in (previous, job)):
+        raise HTTPException(409, "This photo request ID belongs to different image content")
+    duplicate = previous or photos.filter_by(content_hash=digest).first()
+    if duplicate:
+        if client_photo_id:
+            return photo_receipt(duplicate, session, db, already_uploaded=True, full=not background)
+        raise HTTPException(409, "This photo is already in the session. Take a new view for independent evidence.")
+    job = job or jobs.filter_by(content_hash=digest, status="queued").first()
+    if job and not client_photo_id:
+        raise HTTPException(409, "This photo is already queued for recognition")
+    if job is None:
+        job = PhotoRecognitionJob(session_id=session.id, client_photo_id=client_photo_id,
+                                  content_hash=digest, content=content)
+        db.add(job)
+    elif job.status == "failed":
+        if job.error_status < 500:
+            raise HTTPException(job.error_status, job.error_detail)
+        job.content = content
+        job.status = "queued"
     db.commit()
-    db.refresh(class_photo)
-    public_results = [{key: value for key, value in row.items() if key != "embedding"} for row in results]
-    return {"class_photo_id": class_photo.id, "class_photo_url": f"/static/sessions/{class_photo.file_path}",
-            "annotated_photo_url": f"/static/sessions/{class_photo.annotated_path}",
-            "faces_detected": len(faces), "results": public_results, "timings": timings,
-            "message": error or ("Some faces need a clearer photo" if any(not f["quality"]["accepted"] for f in faces) else "Photo processed"),
-            "session_analysis": review_analysis(db, session)}
+    job_id = job.id
+    if background:
+        pending = db.query(PhotoRecognitionJob.id).filter_by(status="queued").limit(FOREGROUND_PHOTO_LIMIT + 1).all()
+    db.close()
+    app.state.recognition_wake.set()
+
+    if not background:
+        # Older clients still wait for the original response.
+        return await wait_for_photo(job_id, full=True)
+    if len(pending) > FOREGROUND_PHOTO_LIMIT:
+        return queued_photo_response(job_id)
+    # Briefly wait for fast jobs while inference stays off the API event loop.
+    deadline = asyncio.get_running_loop().time() + FOREGROUND_PHOTO_WAIT_SECONDS
+    return await wait_for_photo(job_id, full=False, deadline=deadline)
+
+
+def queued_photo_response(job_id):
+    return JSONResponse({"job_id": job_id, "status": "queued"}, status_code=202)
+
+
+async def wait_for_photo(job_id, *, full, deadline=None):
+    loop = asyncio.get_running_loop()
+    while deadline is None or loop.time() < deadline:
+        with SessionLocal() as read_db:
+            job = read_db.get(PhotoRecognitionJob, job_id)
+            result = photo_job_status(job, read_db.get(SessionModel, job.session_id), read_db, full=full)
+            if result is not None:
+                return result
+        await asyncio.sleep(0.1)
+    return queued_photo_response(job_id)
 
 
 @app.post("/api/sessions/{session_id}/confirm")
@@ -776,6 +969,8 @@ async def confirm_session(session_id: str, records: str = Form(...), periods: Op
         if session.confirmation_digest == digest:
             return {"message": "Attendance was already committed", "session_id": session.session_id, "status": "confirmed"}
         raise HTTPException(409, "Attendance is already finalized. It cannot be overwritten by a retry.")
+    if db.query(PhotoRecognitionJob).filter_by(session_id=session.id, status="queued").first():
+        raise HTTPException(409, "Classroom photos are still processing. Try again after review.")
     if not 1 <= (periods if periods is not None else session.periods) <= 4:
         raise HTTPException(400, "Choose between 1 and 4 periods before confirming attendance")
     if session.capture_mode == "panorama" and db.query(ClassPhoto).filter(ClassPhoto.session_id == session.id).count() < 3:
@@ -996,18 +1191,20 @@ async def export_session_attendance(session_id: str, db: DBSession = Depends(get
 # ═══════════════════════════════════════════════════════════════════
 
 @app.get("/api/biometrics/pending")
-async def list_pending_biometrics(db: DBSession = Depends(get_db)):
-    """List all pending biometric updates."""
+async def list_pending_biometrics(db: DBSession = Depends(get_db), summary: bool = False):
+    """List pending biometric updates or count them for the workspace navigation."""
     roster = visible_students(db)
     if db.info["user"].role != "admin":
         roster = roster.filter(Student.class_id.in_(managed_classes(db, db.info["user"])))
     pending = db.query(PendingBiometric).filter(
         PendingBiometric.status == "pending",
         PendingBiometric.student_id.in_(roster.with_entities(Student.id))
-    ).all()
+    )
+    if summary:
+        return {"count": pending.count()}
 
     result = []
-    for p in pending:
+    for p in pending.all():
         student = db.query(Student).filter(Student.id == p.student_id).first()
         result.append({
             "id": p.id,
@@ -1110,6 +1307,32 @@ async def approve_pending_biometric(pending_id: int, db: DBSession = Depends(get
 
     db.commit()
     return {"message": f"Approved {pending.photo_type} photo for {student.name}"}
+
+
+class BulkBiometricApproval(BaseModel):
+    pending_ids: list[int] = Field(min_length=2, max_length=3)
+
+
+@app.post("/api/biometrics/{student_id}/approve-all")
+async def approve_all_biometrics(student_id: int, data: BulkBiometricApproval, db: DBSession = Depends(get_db)):
+    """Review the photos selected for one student, using the individual approval checks."""
+    photos = db.query(PendingBiometric).filter(
+        PendingBiometric.student_id == student_id,
+        PendingBiometric.id.in_(data.pending_ids),
+    ).all()
+    if len(photos) != len(data.pending_ids) or len({photo.photo_type for photo in photos}) != len(photos):
+        raise HTTPException(400, "Select one photo per angle for this student")
+
+    approved_ids = []
+    errors = []
+    for photo in photos:
+        try:
+            await approve_pending_biometric(photo.id, db)
+        except HTTPException as exc:
+            errors.append({"photo_type": photo.photo_type, "message": exc.detail})
+        else:
+            approved_ids.append(photo.id)
+    return {"approved_ids": approved_ids, "errors": errors}
 
 
 @app.post("/api/biometrics/pending/{pending_id}/reject")

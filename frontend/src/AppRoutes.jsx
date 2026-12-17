@@ -26,8 +26,8 @@ function WorkspacePage({user,entry,onPassword,onSignOut}) {
   const onNavigate=page=>{const target=nav.find(([id])=>id===page);if(target)navigate(target[3]);};
   useEffect(()=>{document.title=`${!entry?'Page not found':!allowed?'Access restricted':entry.label || (sessionId?'Session details':'Attendance')} · Attendly`;},[entry,sessionId,allowed]);
   useEffect(()=>{window.scrollTo(0,0);},[location.pathname]);
-  const roleLabel=user.role==='admin'?'Administrator':user.role==='student'?'Student':isManager(user)?'Class teacher':'Teacher';
-  const management=entry?.view==='management' || (entry?.path==='/teacher/dashboard' && isManager(user));
+  const roleLabel=user.role==='admin'?'Administrator':user.role==='student'?'Student':isManager(user)?'Teacher · Class in-charge':'Teacher';
+  const management=entry?.view==='management';
   return <WorkspaceShell user={user} roleLabel={roleLabel} nav={nav} page={allowed?entry.page:''} onNavigate={onNavigate} onPassword={onPassword} onSignOut={onSignOut}>
     {!entry || !allowed ? <div className="card"><h1>{entry?'Access restricted':'Page not found'}</h1><p className="form-hint mt-3">{entry?'This page is not available for your account.':'Check the address or return to your workspace.'}</p><button className="btn btn-primary" onClick={()=>navigate(homePath(user),{replace:true})}>Go to my workspace</button></div> : <Suspense fallback={<div className="loading"><div className="spinner"/>Loading workspace…</div>}>
       {entry.view==='student'?<StudentView key={entry.page} user={user} page={entry.page} selectedSessionId={sessionId} onSelectSession={session=>navigate(`/student/attendance/${encodeURIComponent(session.session_id)}`)} onBack={()=>navigate('/student/attendance')}/>:management?<AdminView key={entry.page} user={user} page={entry.page} onNavigate={onNavigate}/>:<TeacherView user={user} page={entry.page} onNavigate={onNavigate} historySessionId={sessionId}/>}

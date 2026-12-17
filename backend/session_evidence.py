@@ -107,20 +107,20 @@ def ensure_photo_analysis(db, session):
         image = cv2.imread(path)
         if image is None:
             continue
-        faces, error = detect_faces(path, policy=policy)
+        faces, error = detect_faces(image, policy=policy)
         if faces is None:
             continue
         results = match_faces(faces, gallery, policy)
         annotations = []
         for face, result in zip(faces, results):
             crop = os.path.join(session.session_id, f'crop_{uuid.uuid4().hex[:12]}.jpg')
-            valid = save_face_crop(path, face['bbox'], os.path.join(SESSIONS_DIR, crop))
+            valid = save_face_crop(image, face['bbox'], os.path.join(SESSIONS_DIR, crop))
             result.update(embedding=np.asarray(face['embedding']).tolist(), crop_path=crop if valid else None,
                           bbox=face['bbox'], det_score=face['det_score'])
             student = roster.get(result['student_id'])
             annotations.append(dict(result, label=student.name if student else 'Needs review'))
         annotated = os.path.join(session.session_id, 'annotated_' + os.path.basename(path))
-        annotate_class_photo(path, annotations, os.path.join(SESSIONS_DIR, annotated))
+        annotate_class_photo(image, annotations, os.path.join(SESSIONS_DIR, annotated))
         photo.annotated_path = annotated
         if not photo.content_hash:
             photo.content_hash = hashlib.sha256(open(path, 'rb').read()).hexdigest()

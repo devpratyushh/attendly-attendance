@@ -2,7 +2,7 @@
 
 College attendance management with role-based portals, face recognition, and persistent offline capture.
 
-[Production installation](#production-installation) · [User walkthrough](#user-walkthrough) · [Docker test setup](#test-with-docker) · [Local setup](#run-locally) · [Architecture](docs/architecture-and-offline.md)
+[Teacher mobile & offline](docs/teacher-mobile-and-offline.md) · [Production installation](#production-installation) · [User walkthrough](#user-walkthrough) · [Docker test setup](#test-with-docker) · [Local setup](#run-locally) · [Architecture](docs/architecture-and-offline.md)
 
 Attendly helps teachers capture a classroom, review uncertain matches, and finalize attendance. Students can see their own confirmed records and submit enrollment photos; administrators and class teachers manage the school community.
 
@@ -21,6 +21,7 @@ Attendly helps teachers capture a classroom, review uncertain matches, and final
 - Local image cleanup only after verified processing and finalization receipts.
 - Student attendance summaries, subject trends, session history, and CSV exports for authorized teachers.
 - Consent-based biometric enrollment, grouped approval queues, retake notes, and compact profiles using approved student photos.
+- Installable React web app with phone icons, an Install action, mobile teacher navigation, device-first class/roster/history reads, and full production-shell precaching.
 - Responsive layouts with teacher and student accent colors, page search, and a prominent attendance action.
 
 ## Stack
@@ -181,7 +182,7 @@ Vite proxies `/api/*` and authenticated `/static/*` image requests to FastAPI. T
 ## Set up a college
 
 1. Sign in at `/login/admin` and create teacher accounts.
-2. Create classes and appoint their class teachers.
+2. Create classes. Appoint a class in-charge when creating a teacher account, or use **Classes → Edit class & in-charge** to appoint an existing teacher or change the appointment.
 3. Create students with unique roll numbers and assign them to classes.
 4. Connect each subject and class to a teacher under **Subject assignments**.
 5. Students give consent and submit enrollment photos under **My biometrics**. Their class teacher or an administrator reviews submissions.
@@ -195,7 +196,7 @@ Vite proxies `/api/*` and authenticated `/static/*` image requests to FastAPI. T
 | Teacher | Capture, review, history, and export for assigned subjects |
 | Student | Own confirmed attendance, own profile, biometric consent and submissions |
 
-Class teacher is a responsibility assigned to a teacher, not unrestricted administrative access. Profile pictures use an approved front enrollment photo, or another approved angle if necessary. Pending/rejected photos are excluded; accounts without an available photo use initials.
+A class in-charge manages the classes they are appointed to. The same teacher can take attendance for assigned subjects in those classes and in other classes. Profile pictures use an approved front enrollment photo, or another approved angle if necessary. Pending/rejected photos are excluded; accounts without an available photo use initials.
 
 ## User walkthrough
 
@@ -209,7 +210,7 @@ Select **Student** or **Teacher**, then use the credentials provided by your col
 
 ### 2. Find your workspace
 
-The class teacher overview brings classes, students, teaching assignments, and enrollment readiness together. Use the sidebar for management or the bottom-right **Take attendance** button to start a lecture. Regular teachers see their own teaching dashboard without class-management access.
+The teacher home brings assigned subjects and recent teaching activity together. Class teachers can open their management pages from the sidebar or Manage on a phone. Use the sidebar for management or the bottom-right **Take attendance** button to start a lecture. Regular teachers see their own teaching dashboard without class-management access.
 
 ![Class teacher dashboard with class metrics, enrollment readiness, and the Take attendance action](docs/images/02-teacher-dashboard.jpg)
 
