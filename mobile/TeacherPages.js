@@ -98,6 +98,7 @@ export function SessionHistory({owner,online,sessions,selected,onSelect,onResume
             <Row title={student.name} description={student.roll_no}>
               {label==='Present' && <Badge>{student.method==='manual'?'Manual':'Auto'}</Badge>}
             </Row>
+            {student.no_longer_enrolled && <Badge>No longer enrolled</Badge>}
             {!!student.confidence && <Text style={styles.muted}>Score {student.confidence.toFixed(3)}</Text>}
             {!!student.manual_reason && <Text style={styles.muted}>Reason{' '}{student.manual_reason}</Text>}
             <View style={styles.row}>{[[student.enrolled_photo_url,'Enrolled'],[student.crop_url,'Detected']].map(([uri,name])=>uri && <View key={name}><Photo url={uri} label={name} style={{width:70,height:70}}/><Text style={styles.muted}>{name}</Text></View>)}</View>

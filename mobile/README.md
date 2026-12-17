@@ -8,7 +8,7 @@ Camera and gallery captures, class rosters, and review decisions are stored in a
 
 ## Local build
 
-Use Node 22, JDK 17, Android SDK platform 36, Android build tools 36.0.0, and NDK 27.1.12297006. Configure `ANDROID_HOME` and `JAVA_HOME`. Run `npm ci` in this directory, then run `./gradlew :app:assembleRelease` from `android`. The generated Android project uses the development key by default.
+Use Node 22, JDK 17, Android SDK platform 36, Android build tools 36.0.0, and NDK 27.1.12297006. Configure `ANDROID_HOME` and `JAVA_HOME`. Run `npm ci` in this directory, then run `./gradlew :app:assembleRelease` from `android`. The generated Android project uses the development key in `~/.android/debug.keystore` by default; Android tooling generates it when needed.
 
 Set `EXPO_PUBLIC_ATTENDLY_ORIGIN` before building to use a different Attendly API. The default is `https://attendly.devpratyush.cv`. Encrypted storage and camera capture require a native build.
 

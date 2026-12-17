@@ -23,6 +23,7 @@ export function Profile({person,role}) {
 
 export default function Management({user,page}) {
   const [data,setData]=useState(null),[students,setStudents]=useState([]),[modal,setModal]=useState(null);
+  const [filter,setFilter]=useState('current');
   const [query,setQuery]=useState(''),[error,setError]=useState(''),[notice,setNotice]=useState(''),[busy,setBusy]=useState(false);
   const lock=useRef(false);
   const refresh=useCallback(async()=>{
@@ -44,6 +45,7 @@ export default function Management({user,page}) {
   const classes=data?.classes.map(item=>({value:item.id,label:item.name})) || [];
   const teachers=data?.teachers.map(item=>({value:item.id,label:item.name})) || [];
   const accounts=data?.users.filter(item=>matches(query,item.name,item.username,item.roll_no)) || [];
+  const formerStudents=(data?.former_students || []).filter(item=>matches(query,item.name,item.roll_no));
   const headings={
     accounts:['Your students','Create sign-ins and keep your school community up to date.'],
     classes:['Classes','Give every class a home and a teacher to guide it.'],
@@ -58,6 +60,15 @@ export default function Management({user,page}) {
       <Button label="Create account" icon={Plus} kind="primary" onPress={()=>open('account')}/>
       {!!classes.length && <Button label="Import accounts from CSV" onPress={()=>open('import')}/>}
       <Field placeholder="Search by name, username, or roll number…" value={query} onChangeText={setQuery}/>
+      <Select label="Enrollment" value={filter} options={[{value:'current',label:'Current accounts'},{value:'former',label:'Former students'}]} onChange={setFilter}/>
+      {filter==='former' ? <>
+        {!formerStudents.length && <Notice>{query?'No matching former students.':'No former students on record.'}</Notice>}
+        {formerStudents.map(item=><View key={item.id} style={styles.card}>
+          <Row title={item.name} description={[item.roll_no,item.class_name || className(item.class_id)].filter(Boolean).join(' · ')} onPress={()=>open('former',item)}/>
+          <Badge>No longer enrolled</Badge>
+          <Button label="View record" onPress={()=>open('former',item)}/>
+        </View>)}
+      </> : <>
       {!accounts.length && <Notice>{query?'No matching people.':'Create an account to add a student.'}</Notice>}
       {accounts.map(item=>{
         const person={...item,...students.find(student=>student.id===item.student_id),class_name:className(item.class_id)};
@@ -66,6 +77,7 @@ export default function Management({user,page}) {
           <View style={styles.wrap}><Button label="Reset password" onPress={()=>open('reset',item)}/><Button label="Remove" kind="danger" onPress={()=>open('delete',item)}/></View>
         </View>;
       })}
+      </>}
     </>}
     {data && page==='classes' && <>
       {!data.classes.length && <Notice>No managed classes yet.</Notice>}
@@ -85,7 +97,8 @@ export default function Management({user,page}) {
     </>}
     {data && page==='biometrics' && <Biometrics students={students} refresh={refresh}/>}
     {modal?.type==='import' && <ImportAccounts classes={classes} busy={busy} error={error} close={()=>{if(!busy){setModal(null);setError('');}}} run={run}/>}
-    {modal && modal.type!=='import' && <ManagementForm key={modal.type} modal={modal} classes={classes} teachers={teachers} busy={busy} error={error} close={()=>{if(!busy){setModal(null);setError('');}}} run={run}/>}
+    {modal?.type==='former' && <FormerStudentRecord student={modal.item} close={()=>setModal(null)}/>}
+    {modal && !['import','former'].includes(modal.type) && <ManagementForm key={modal.type} modal={modal} classes={classes} teachers={teachers} busy={busy} error={error} close={()=>{if(!busy){setModal(null);setError('');}}} run={run}/>}
   </>;
 }
 
@@ -154,7 +167,7 @@ function ManagementForm({modal:{type,item},classes,teachers,busy,error,close,run
       {field('username','Username',{maxLength:80,autoCapitalize:'none'})}{field('password','Initial password (8 characters or more)',password)}
     </>}
     {type==='reset' && <><Text style={styles.muted}>{item.name} will need to sign in again.</Text>{field('password','New password (8 characters or more)',password)}</>}
-    {type==='delete' && <Text style={styles.muted}>Remove {item.name}’s account, attendance records, and enrolled photos?</Text>}
+    {type==='delete' && <Text style={styles.muted}>Remove {item.name}’s sign-in access and enrolled biometric data? Their class, subjects, and attendance will be preserved under Former students as “No longer enrolled”.</Text>}
     {type==='deleteSubject' && <Text style={styles.muted}>Remove {item.subject_name}? Subjects with attendance history must be reassigned.</Text>}
     {type==='subject' && <>
       {item?<Text style={styles.muted}>{item.subject_name} · {item.class_name}</Text>:<>
@@ -263,4 +276,28 @@ function Biometrics({students,refresh}) {
       {roster.map(item=><Row key={item.id} title={item.name} description={item.roll_no} onPress={()=>setStudentId(item.id)}><Badge>{!item.has_embeddings?'Needs enrollment':item.consent_given?'Ready for recognition':'Consent required'}</Badge></Row>)}
     </View>}
   </>;
+}
+
+function FormerStudentRecord({student,close}) {
+  const [record,setRecord]=useState(null),[error,setError]=useState('');
+  useEffect(()=>{
+    let active=true;
+    api('/api/admin/former-students/'+student.id).then(value=>{if(active)setRecord(value);}).catch(error=>{if(active)setError(error.message);});
+    return ()=>{active=false;};
+  },[student.id]);
+  return <Sheet title={student.name} close={close}>
+    <Text style={styles.muted}>Roll no. {student.roll_no}</Text>
+    <Badge>No longer enrolled</Badge>
+    <Text style={styles.muted}>Since {new Date(student.archived_at).toLocaleDateString('en-IN')}</Text>
+    <Notice error>{error}</Notice>
+    {!record && !error && <ActivityIndicator color={colors.green}/>}
+    {record && <>
+      <Text style={styles.heading}>Enrollment at departure</Text>
+      <Text style={styles.label}>{record.enrollment_at_departure?.class_name || 'Class not recorded'}</Text>
+      {record.enrollment_at_departure?.subjects.map(subject=><Row key={subject.code} title={subject.name} description={subject.code}/>)}
+      <Text style={styles.heading}>Attendance history</Text>
+      {!record.attendance.length && <Notice>No attendance on record.</Notice>}
+      {record.attendance.map(row=><Row key={row.session_id} title={row.subject_name || 'Subject not recorded'} description={[row.subject_code,row.class_name,new Date(row.date).toLocaleDateString('en-IN'),row.periods+' periods',row.status,row.manual_reason].filter(Boolean).join(' · ')}/>)}
+    </>}
+  </Sheet>;
 }

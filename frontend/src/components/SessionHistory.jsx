@@ -87,6 +87,7 @@ export default function SessionHistory({ owner, onResume, sessionId, onSelectSes
                   <div>
                     <div className="student-name">{s.name}</div>
                     <div className="student-roll">{s.roll_no}</div>
+                    {s.no_longer_enrolled && <span className="badge neutral">No longer enrolled</span>}
                   </div>
                   <div className="flex items-center gap-2">
                     <span className="badge badge-present">
@@ -136,6 +137,7 @@ export default function SessionHistory({ owner, onResume, sessionId, onSelectSes
                 <div className="student-info">
                   <div className="student-name">{s.name}</div>
                   <div className="student-roll">{s.roll_no}</div>
+                    {s.no_longer_enrolled && <span className="badge neutral">No longer enrolled</span>}
                 </div>
               </div>
             ))}
